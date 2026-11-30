@@ -597,7 +597,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
 
-        if not self.is_first_pp_rank or self.scheduler_config.num_layer_groups > 1:
+        if not self.is_first_pp_rank:
             # PP receives and local layer continuations share persistent inputs
             # sized for the max capture size so they can be sliced per batch.
             # Save as persistent member so runtime can copy received data
@@ -612,6 +612,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.intermediate_tensors,
                 self.max_num_tokens,
                 self.model_config.mrope_num_dims,
+            )
+        elif self.scheduler_config.num_layer_groups > 1:
+            # A local layer group hands its activations to the next group on the
+            # same rank; no PP send or positions relay is involved.
+            self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
+                batch_size=self.max_num_tokens,
+                dtype=self.model_config.dtype,
+                device=self.device,
             )
 
         get_offloader().post_init()
