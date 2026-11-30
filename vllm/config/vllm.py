@@ -659,6 +659,12 @@ class VllmConfig:
 
     @property
     def max_concurrent_batches(self) -> int:
+        if self.scheduler_config.num_layer_groups > 1:
+            # Layered prefill plans one engine step at a time: a tick's plan is
+            # the previous tick's group cursor advanced by one, and a group that
+            # is not terminal samples nothing, so there is no output for a
+            # pipelined batch queue to hold.
+            return 1
         # PP requires PP-size concurrent batches to fill the pipeline.
         # Async scheduling requires 2 concurrent batches to overlap.
         pp_size = self.parallel_config.pipeline_parallel_size
