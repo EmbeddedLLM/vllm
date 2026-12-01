@@ -206,7 +206,7 @@ class LayeredPrefillScheduler(Scheduler):
             for req_id, num_tokens in stage.num_scheduled_tokens.items()
         }
         scheduled.update(decode.num_scheduled_tokens)
-        return replace(
+        output = replace(
             housekeeping,
             scheduled_new_reqs=[],
             scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -219,6 +219,15 @@ class LayeredPrefillScheduler(Scheduler):
             layered_decode_output=decode,
             layered_completion_output=completed,
         )
+        if self.skip_idle_steps and output.total_num_scheduled_tokens:
+            # The base schedule() latches an "idle step" when its own output has
+            # no tokens, and only clears it when update_from_output sees that
+            # same object. This schedule returns a derived output and hands the
+            # completion output to update_from_output, so the identity check
+            # never matches and a group tick (housekeeping has no tokens, the
+            # retained batch does) would latch the scheduler shut for good.
+            self._idle_step = None
+        return output
 
     def _schedule_available(
         self, throttle_prefills: bool, admit_prefills: bool
@@ -331,7 +340,10 @@ class LayeredPrefillScheduler(Scheduler):
         # Publishing at the in-flight frontier is only safe because the engine
         # waits for the last rank's sample before this runs, so every PP stage
         # has written that KV. A pipelined batch queue would break that.
-        assert self.vllm_config.max_concurrent_batches == 1
+        assert self.vllm_config.max_concurrent_batches == 1, (
+            "publishing cached blocks at the in-flight frontier requires a "
+            "single batch in flight"
+        )
         for req_id in scheduler_output.num_scheduled_tokens:
             if (request := self.requests.get(req_id)) is not None:
                 self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)

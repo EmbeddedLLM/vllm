@@ -10150,6 +10150,36 @@ def test_layered_prefill_overlaps_batched_requests_across_pipeline_ranks(
     assert not scheduler.has_unfinished_requests()
 
 
+@pytest.mark.parametrize("pp_size,num_groups", [(2, 2), (2, 3), (3, 2)])
+def test_layered_prefill_keeps_scheduling_while_a_batch_is_retained(
+    pp_size, num_groups
+):
+    """A group tick must not latch the scheduler shut.
+
+    On PP the base scheduler latches an idle step whenever its own output carries
+    no tokens, and clears it only when update_from_output sees that same object.
+    A layered tick returns a derived output and hands the completion output to
+    update_from_output, so without an explicit clear a middle-group tick (no
+    housekeeping tokens, retained batch still in flight) stops the engine from
+    scheduling anything ever again.
+    """
+    scheduler = create_layered_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        pipeline_parallel_size=pp_size,
+        num_layer_groups=num_groups,
+        max_num_batched_tokens=32,
+    )
+    assert scheduler.skip_idle_steps
+    requests = create_requests(num_requests=1, num_tokens=16, max_tokens=2)
+    for request in requests:
+        scheduler.add_request(request)
+    for _ in range(pp_size * num_groups):
+        scheduler.schedule()
+        # A retained batch still needs its next group and its decode sample.
+        assert scheduler.should_schedule()
+    assert requests[0].num_computed_tokens > 0
+
+
 @pytest.mark.parametrize("pp_size", [1, 2])
 def test_layered_prefill_steps_decode_alongside_groups(pp_size):
     """A batch keeps decoding while a new prefill walks the layer groups.
