@@ -1609,11 +1609,13 @@ class VllmConfig:
     def _validate_layered_prefill(self) -> None:
         scheduler = self.scheduler_config
         parallel = self.parallel_config
-        if scheduler.async_scheduling or scheduler.scheduler_cls is not None:
-            raise ValueError(
-                "Layered prefill requires synchronous scheduling and the "
-                "built-in scheduler."
-            )
+        if scheduler.scheduler_cls is not None:
+            raise ValueError("Layered prefill requires the built-in scheduler.")
+        # Async scheduling is accepted but has no effect here: layered keeps one
+        # engine step in flight (see max_concurrent_batches), and the engine
+        # waits for each step's output before scheduling the next. Accepting the
+        # flag keeps layered usable with the default scheduler config instead of
+        # refusing to start.
         if envs.VLLM_PP_TRANSPORT == "copy_engine":
             # Group handoff sends tensors directly so it can receive at the
             # producer's terminal group rather than at the next forward's start,
@@ -1621,7 +1623,6 @@ class VllmConfig:
             raise ValueError(
                 "Layered prefill does not support VLLM_PP_TRANSPORT=copy_engine."
             )
-        scheduler.async_scheduling = False
         unsupported = {
             "speculative decoding": self.speculative_config is not None,
             "KV transfer": self.kv_transfer_config is not None,

@@ -91,7 +91,7 @@ DEVICE_TYPE = current_platform.device_type
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @pytest.mark.parametrize("gpt_oss", [False, True])
-def test_layered_prefill_selects_synchronous_runner(
+def test_layered_prefill_keeps_async_scheduling_with_one_batch(
     monkeypatch, enforce_eager, gpt_oss, tmp_path
 ):
     from transformers import GptOssConfig, LlamaConfig
@@ -117,8 +117,11 @@ def test_layered_prefill_selects_synchronous_runner(
                 max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
             ),
         )
+        # One engine step in flight: layered plans are per-tick cursor
+        # advances, so a pipelined batch queue has nothing to consume. Async
+        # scheduling itself is left alone (the scheduler default keeps it on).
         assert config.max_concurrent_batches == 1
-        assert not config.scheduler_config.async_scheduling
+        assert config.scheduler_config.async_scheduling
         assert model.enforce_eager == enforce_eager
         assert config.compilation_config.mode == CompilationMode.NONE
         if enforce_eager:
