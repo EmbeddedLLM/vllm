@@ -10106,8 +10106,11 @@ def test_layered_prefill_overlaps_batched_requests_across_pipeline_ranks(
         max_num_batched_tokens=32,
     )
     num_batches = 3
-    assert scheduler.vllm_config.max_concurrent_batches == pp_size
-    assert scheduler.vllm_config.max_in_flight_tokens == 32 * pp_size
+    # Layered prefill executes one engine step at a time (lockstep), so a single
+    # batch is in flight even with PP. The scheduler still keeps one batch per PP
+    # stage and overlaps them across ranks, which is what this test asserts.
+    assert scheduler.vllm_config.max_concurrent_batches == 1
+    assert scheduler.vllm_config.max_in_flight_tokens == 32
     requests = create_requests(
         num_requests=2 * num_batches, num_tokens=16, max_tokens=1
     )

@@ -362,6 +362,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
+                lockstep=self.scheduler_config.num_layer_groups > 1,
             )
 
         # Samplers and decode_query_len created in load_model() after

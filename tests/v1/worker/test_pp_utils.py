@@ -5,6 +5,7 @@
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from vllm.v1.worker.gpu import pp_utils
 
@@ -166,3 +167,54 @@ def test_finishing_prefill_row_does_not_drop_a_sibling_row():
 
     assert mask is not None
     assert mask.tolist() == [False, True]
+
+
+def _pp_handler(monkeypatch, world_size: int, lockstep: bool, is_last_rank: bool):
+    """Build a PPHandler with the device/collective plumbing mocked out.
+
+    Only the recv queue depth is under test; it is what decides how many engine
+    steps a sampled batch waits before the first rank consumes it.
+    """
+    group = Mock(
+        world_size=world_size,
+        is_last_rank=is_last_rank,
+        last_rank=world_size - 1,
+    )
+    group.make_sibling_device_group.return_value = Mock()
+    monkeypatch.setattr(pp_utils, "get_pp_group", lambda: group)
+    monkeypatch.setattr(pp_utils.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(pp_utils.torch.cuda, "current_stream", lambda device: Mock())
+    monkeypatch.setattr(pp_utils.torch.cuda, "Stream", lambda device: Mock())
+    return pp_utils.PPHandler(
+        max_num_reqs=4,
+        num_speculative_steps=0,
+        device=pp_utils.torch.device("cpu"),
+        lockstep=lockstep,
+    )
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_lockstep_consumes_sampled_tokens_next_step(monkeypatch, world_size):
+    """Layered prefill steps in lockstep, so the recv ring must be depth 1.
+
+    A completion tick's sampled tokens are scheduled for decode on the very next
+    tick. With a pp_size-deep ring the first rank would consume them pp_size
+    steps late and feed a stale token to decode (the PP2 layered token lag).
+    """
+    handler = _pp_handler(monkeypatch, world_size, lockstep=True, is_last_rank=False)
+
+    assert len(handler.queue) == 1
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_pipelined_ring_keeps_pp_size_depth(monkeypatch, world_size):
+    """Plain pipelined PP is unchanged: the ring stays pp_size deep."""
+    handler = _pp_handler(monkeypatch, world_size, lockstep=False, is_last_rank=False)
+
+    assert len(handler.queue) == world_size
+
+
+def test_last_rank_has_no_recv_queue(monkeypatch):
+    handler = _pp_handler(monkeypatch, 2, lockstep=True, is_last_rank=True)
+
+    assert len(handler.queue) == 0
