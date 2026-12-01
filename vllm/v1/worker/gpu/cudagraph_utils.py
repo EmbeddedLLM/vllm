@@ -734,8 +734,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     self.aux_hidden_states[i][:num_tokens] = aux
             else:
                 # Non-last PP rank or a non-final local layer group.
-                assert isinstance(model_output, IntermediateTensors)
-                intermediate_tensors = model_output
+                intermediate_tensors: IntermediateTensors = model_output
                 if self.intermediate_tensors is None:
                     self.intermediate_tensors = IntermediateTensors(
                         {

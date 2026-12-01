@@ -161,7 +161,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
-from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.pp_utils import PPHandler, pp_lockstep
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -263,7 +263,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.is_first_pp_rank = get_pp_group().is_first_rank
         self.is_last_pp_rank = get_pp_group().is_last_rank
 
-        # A layered tick can prepare prefill, decode, and merged sampler inputs.
+        # A layered tick issues two forwards (the local layer group and the
+        # full-depth decode) and merges both into one sampler batch, so the
+        # forward budget is three per concurrent batch.
         max_concurrent_forwards = vllm_config.max_concurrent_batches
         if self.scheduler_config.num_layer_groups > 1:
             max_concurrent_forwards *= 3
@@ -362,7 +364,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
-                lockstep=self.scheduler_config.num_layer_groups > 1,
+                lockstep=pp_lockstep(self.scheduler_config),
             )
 
         # Samplers and decode_query_len created in load_model() after
@@ -479,9 +481,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
         if self.pp_handler is not None:
-            self.pp_handler.relay_positions = (
-                self.model_state.positions_depend_on_encoder
-            )
+            relay_positions = self.model_state.positions_depend_on_encoder
+            if relay_positions and self.scheduler_config.num_layer_groups > 1:
+                # Group handoff sends activations only; it would have to relay
+                # PP_POSITIONS_KEY as well, and stage_layered_intermediates would
+                # index a key the producer never sends.
+                raise ValueError(
+                    "Layered prefill does not support models whose positions "
+                    "depend on encoder outputs."
+                )
+            self.pp_handler.relay_positions = relay_positions
 
         self.decode_query_len = (
             self.num_speculative_steps
@@ -598,7 +607,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
 
-        if not self.is_first_pp_rank:
+        if not self.is_first_pp_rank or self.scheduler_config.num_layer_groups > 1:
             # PP receives and local layer continuations share persistent inputs
             # sized for the max capture size so they can be sliced per batch.
             # Save as persistent member so runtime can copy received data
@@ -608,19 +617,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dtype=self.model_config.dtype,
                 device=self.device,
             )
+        if not self.is_first_pp_rank:
             assert self.pp_handler is not None
+            # Created by the branch above, which also covers non-first ranks.
+            assert self.intermediate_tensors is not None
             self.pp_handler.add_positions_buffer(
                 self.intermediate_tensors,
                 self.max_num_tokens,
                 self.model_config.mrope_num_dims,
-            )
-        elif self.scheduler_config.num_layer_groups > 1:
-            # A local layer group hands its activations to the next group on the
-            # same rank; no PP send or positions relay is involved.
-            self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
-                batch_size=self.max_num_tokens,
-                dtype=self.model_config.dtype,
-                device=self.device,
             )
 
         get_offloader().post_init()

@@ -1617,9 +1617,8 @@ class VllmConfig:
         # flag keeps layered usable with the default scheduler config instead of
         # refusing to start.
         if envs.VLLM_PP_TRANSPORT == "copy_engine":
-            # Group handoff sends tensors directly so it can receive at the
-            # producer's terminal group rather than at the next forward's start,
-            # which bypasses the copy-engine transport.
+            # create_pp_transport would silently fall back to NCCL; an explicit
+            # opt-in to copy engines is a configuration error, not a surprise.
             raise ValueError(
                 "Layered prefill does not support VLLM_PP_TRANSPORT=copy_engine."
             )
@@ -1633,6 +1632,9 @@ class VllmConfig:
             "DBO": parallel.enable_dbo,
             "EPLB": parallel.enable_eplb,
             "HiSparse": self.attention_config.hisparse_config is not None,
+            # A group forward would run the logits-only batch while the runner
+            # still expects activations for every row.
+            "KV-sharing fast prefill": self.cache_config.kv_sharing_fast_prefill,
         }
         for feature, enabled in unsupported.items():
             if enabled:

@@ -4,6 +4,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -14,6 +15,9 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+if TYPE_CHECKING:
+    from vllm.config import SchedulerConfig
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -52,6 +56,16 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
         finished_prefill &= input_batch.is_prefilling_np
         need_sampled_mask &= ~finished_prefill
     return need_sampled_mask if need_sampled_mask.any() else None
+
+
+def pp_lockstep(scheduler_config: "SchedulerConfig") -> bool:
+    """Whether PP sampled tokens must be consumed one engine step after receive.
+
+    Layered prefill runs one batch at a time (see `VllmConfig.max_concurrent_batches`),
+    so a completion tick's tokens are scheduled for decode on the next tick. Plain
+    pipelined PP keeps `pp_size` batches in flight and needs `pp_size` steps.
+    """
+    return getattr(scheduler_config, "num_layer_groups", 1) > 1
 
 
 class PPHandler:

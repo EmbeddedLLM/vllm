@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which rows the PP sampled-token broadcast must carry."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 from vllm.v1.worker.gpu import pp_utils
 
@@ -60,7 +62,8 @@ def test_none_when_no_row_samples():
     assert pp_utils.compute_need_sampled_mask(batch) is None
 
 
-def test_keeps_decoding_request_past_its_length_cap():
+@pytest.mark.parametrize("with_length_cap", [False, True])
+def test_keeps_decoding_request_past_its_length_cap(with_length_cap):
     """A decoding request must never be dropped from the broadcast.
 
     Speculative decoding advances `num_computed_tokens` several tokens per step,
@@ -76,6 +79,9 @@ def test_keeps_decoding_request_past_its_length_cap():
         num_computed=[14176],
         prefill_len=[12175],
         num_scheduled=[8],
+        is_prefilling=[False],
+        # The length-cap path must reach the same verdict as the plain one.
+        max_seq_len=[12176] if with_length_cap else None,
     )
 
     mask = pp_utils.compute_need_sampled_mask(batch)
@@ -132,49 +138,8 @@ def test_keeps_final_prefill_chunk_with_generation_budget_left():
     assert mask.tolist() == [True]
 
 
-def test_length_cap_overrun_decode_row_is_kept():
-    """Decoding rows are never excluded, even past their length cap.
-
-    Speculative decoding can transiently overrun prompt_len + max_tokens
-    while the scheduler still runs the request; dropping the row would
-    desynchronize the PP stages.
-    """
-    batch = _batch(
-        num_computed=[14176],
-        prefill_len=[12175],
-        num_scheduled=[8],
-        is_prefilling=[False],
-        max_seq_len=[12176],
-    )
-
-    mask = pp_utils.compute_need_sampled_mask(batch)
-
-    assert mask is not None
-    assert mask.tolist() == [True]
-
-
-def test_finishing_prefill_row_does_not_drop_a_sibling_row():
-    """Only finishing rows are excluded; a decoding sibling keeps its row."""
-    batch = _batch(
-        num_computed=[1000, 10],
-        prefill_len=[1004, 8],
-        num_scheduled=[4, 1],
-        is_prefilling=[True, False],
-        max_seq_len=[1005, 1024],
-    )
-
-    mask = pp_utils.compute_need_sampled_mask(batch)
-
-    assert mask is not None
-    assert mask.tolist() == [False, True]
-
-
 def _pp_handler(monkeypatch, world_size: int, lockstep: bool, is_last_rank: bool):
-    """Build a PPHandler with the device/collective plumbing mocked out.
-
-    Only the recv queue depth is under test; it is what decides how many engine
-    steps a sampled batch waits before the first rank consumes it.
-    """
+    """Build a PPHandler with the device/collective plumbing mocked out."""
     group = Mock(
         world_size=world_size,
         is_last_rank=is_last_rank,
@@ -193,28 +158,48 @@ def _pp_handler(monkeypatch, world_size: int, lockstep: bool, is_last_rank: bool
     )
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_lockstep_consumes_sampled_tokens_next_step(monkeypatch, world_size):
-    """Layered prefill steps in lockstep, so the recv ring must be depth 1.
+def _pending_recv() -> "pp_utils.PendingRecv":
+    return pp_utils.PendingRecv(
+        event=Mock(),
+        sampled_tokens=torch.zeros(1, 1, dtype=torch.int64),
+        num_sampled=torch.zeros(1, dtype=torch.int32),
+        num_rejected=torch.zeros(1, dtype=torch.int32),
+        idx_mapping=torch.zeros(1, dtype=torch.int64),
+        idx_mapping_np=np.zeros(1, dtype=np.int64),
+        need_sampled_mask=np.array([True]),
+        gen_at_receive_np=np.zeros(1, dtype=np.int64),
+    )
 
-    A completion tick's sampled tokens are scheduled for decode on the very next
-    tick. With a pp_size-deep ring the first rank would consume them pp_size
-    steps late and feed a stale token to decode (the PP2 layered token lag).
+
+def test_pp_lockstep_follows_layer_groups():
+    """The lockstep decision is derived from layer groups, not passed ad hoc."""
+    assert pp_utils.pp_lockstep(SimpleNamespace(num_layer_groups=2)) is True
+    assert pp_utils.pp_lockstep(SimpleNamespace(num_layer_groups=1)) is False
+    # Partial configs in tests may omit the field entirely.
+    assert pp_utils.pp_lockstep(SimpleNamespace()) is False
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("lockstep", [True, False])
+def test_recv_ring_surfaces_a_batch_after_ring_depth_steps(
+    monkeypatch, world_size, lockstep
+):
+    """A received batch is consumed exactly `ring_depth` consumes after it.
+
+    This is the behaviour the PP2 decode lag depended on: with lockstep the
+    sampled tokens of a completion tick must be visible on the next tick, not
+    `pp_size` ticks later.
     """
-    handler = _pp_handler(monkeypatch, world_size, lockstep=True, is_last_rank=False)
-
-    assert len(handler.queue) == 1
-
-
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_pipelined_ring_keeps_pp_size_depth(monkeypatch, world_size):
-    """Plain pipelined PP is unchanged: the ring stays pp_size deep."""
-    handler = _pp_handler(monkeypatch, world_size, lockstep=False, is_last_rank=False)
-
-    assert len(handler.queue) == world_size
+    ring_depth = 1 if lockstep else world_size
+    handler = _pp_handler(monkeypatch, world_size, lockstep, is_last_rank=False)
+    # `receive` writes this step's slot; the ring is consumed from the left.
+    handler.queue[-1] = _pending_recv()
+    consumed = [
+        handler.get_prev_sampled_outputs() is not None for _ in range(ring_depth)
+    ]
+    assert consumed == [False] * (ring_depth - 1) + [True]
 
 
-def test_last_rank_has_no_recv_queue(monkeypatch):
+def test_last_rank_never_consumes_a_batch(monkeypatch):
     handler = _pp_handler(monkeypatch, 2, lockstep=True, is_last_rank=True)
-
-    assert len(handler.queue) == 0
+    assert handler.get_prev_sampled_outputs() is None

@@ -328,6 +328,10 @@ class LayeredPrefillScheduler(Scheduler):
     ) -> dict[int, EngineCoreOutputs]:
         if scheduler_output.layered_completion_output is not None:
             scheduler_output = scheduler_output.layered_completion_output
+        # Publishing at the in-flight frontier is only safe because the engine
+        # waits for the last rank's sample before this runs, so every PP stage
+        # has written that KV. A pipelined batch queue would break that.
+        assert self.vllm_config.max_concurrent_batches == 1
         for req_id in scheduler_output.num_scheduled_tokens:
             if (request := self.requests.get(req_id)) is not None:
                 self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)

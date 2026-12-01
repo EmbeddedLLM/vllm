@@ -69,6 +69,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.layered_prefill import LayeredPrefillScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -10011,17 +10012,25 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
 
 
 def create_layered_scheduler(**kwargs):
-    return create_scheduler(**kwargs)
+    scheduler = create_scheduler(**kwargs)
+    # The name promises a layered scheduler; assert the class that carries the
+    # behaviour instead of trusting the config path.
+    assert isinstance(scheduler, LayeredPrefillScheduler)
+    return scheduler
 
 
 @pytest.mark.parametrize("pp_size,num_groups", [(1, 2), (2, 2), (2, 3), (3, 2)])
-def test_layered_prefill_advances_within_each_pipeline_rank(pp_size, num_groups):
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_layered_prefill_advances_within_each_pipeline_rank(
+    pp_size, num_groups, async_scheduling
+):
     """Keep the admitted batch intact through every local layer group."""
     scheduler = create_layered_scheduler(
         model="Qwen/Qwen3-0.6B",
         pipeline_parallel_size=pp_size,
         num_layer_groups=num_groups,
         max_num_batched_tokens=32,
+        async_scheduling=async_scheduling,
     )
     requests = create_requests(num_requests=2, num_tokens=16, max_tokens=2)
     for request in requests:
@@ -10139,6 +10148,77 @@ def test_layered_prefill_overlaps_batched_requests_across_pipeline_ranks(
                 assert req.num_computed_tokens == 16 * finished
                 assert req.num_output_tokens == int(finished)
     assert not scheduler.has_unfinished_requests()
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_layered_prefill_steps_decode_alongside_groups(pp_size):
+    """A batch keeps decoding while a new prefill walks the layer groups.
+
+    This is the feature's headline behaviour: the decode row must appear in the
+    plan on the same ticks that a stage is busy with a prefill group, otherwise
+    layering would just be serialised chunking.
+    """
+
+    def sample(scheduler, output, request):
+        completed = output.layered_completion_output or output
+        _model_output(
+            scheduler,
+            output,
+            [
+                [123]
+                if scheduler.requests[req_id].num_computed_tokens
+                >= scheduler.requests[req_id].num_tokens
+                else []
+                for req_id in completed.num_scheduled_tokens
+            ],
+        )
+
+    scheduler = create_layered_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        pipeline_parallel_size=pp_size,
+        num_layer_groups=2,
+        max_num_batched_tokens=32,
+    )
+    # Enough headroom that the decode request is still decoding while the
+    # prefill walks every group, otherwise the cap ends it mid-traversal.
+    decode_req, prefill_req = create_requests(
+        num_requests=2, num_tokens=16, max_tokens=8
+    )
+    scheduler.add_request(decode_req)
+    while not decode_req.output_token_ids:
+        sample(scheduler, scheduler.schedule(), decode_req)
+    assert decode_req.num_output_tokens == 1
+
+    scheduler.add_request(prefill_req)
+    overlapping_ticks = 0
+    for _ in range(2 * pp_size):
+        output = scheduler.schedule()
+        decode_rows = (
+            output.layered_decode_output.num_scheduled_tokens
+            if output.layered_decode_output is not None
+            else {}
+        )
+        busy_stages = [
+            stage
+            for stage in output.layered_prefill_outputs or []
+            if stage.num_scheduled_tokens
+        ]
+        if busy_stages:
+            # The prefill is mid-flight, so the decode must ride along.
+            assert decode_rows.get(decode_req.request_id) == 1
+            assert any(
+                prefill_req.request_id in stage.num_scheduled_tokens
+                for stage in busy_stages
+            )
+            overlapping_ticks += 1
+        sample(scheduler, output, decode_req)
+
+    # Every group of the late prefill must have overlapped the decode.
+    assert overlapping_ticks == 2 * pp_size
+    assert len(decode_req.output_token_ids) >= 2
+    # The late prefill finished and produced its first token of its own.
+    assert prefill_req.num_computed_tokens == prefill_req.num_prompt_tokens
+    assert prefill_req.num_output_tokens == 1
 
 
 @pytest.mark.parametrize("active_limit", [None, 2])

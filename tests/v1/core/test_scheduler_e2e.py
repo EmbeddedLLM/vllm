@@ -93,7 +93,10 @@ def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
         engine = runner.llm.llm_engine
         core = engine.engine_core.engine_core
         scheduler = core.scheduler
-        assert core.batch_queue_size == pp
+        # Layered prefill keeps one engine step in flight, so the pipelined PP
+        # batch queue must not exist even at PP>1.
+        assert core.batch_queue_size == 1
+        assert core.batch_queue is None
         plans = []
         original_schedule = scheduler.schedule
 
