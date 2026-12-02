@@ -10456,6 +10456,68 @@ def test_layered_prefill_keeps_partial_kv_out_of_prefix_cache():
     assert cached_tokens > 0
 
 
+def test_layered_prefill_consumes_the_hybrid_chunk_range_once():
+    """Hybrid models record mid-block state when the chunk range is consumed.
+
+    Layered publishes at the completion frontier, and the base scheduler publishes
+    again at a lower frontier. The recorded chunk range must be consumed exactly
+    once, and nothing may be published while the batch is still being traversed.
+    """
+    block_size = 16
+    scheduler = create_layered_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        pipeline_parallel_size=2,
+        num_layer_groups=2,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+        ),
+    )
+    assert scheduler.has_mamba_layers
+    coordinator = scheduler.kv_cache_manager.coordinator
+    chunk_ranges = [
+        manager
+        for manager in coordinator.single_type_managers
+        if hasattr(manager, "_req_chunk_ranges")
+    ]
+    assert chunk_ranges, "expected a mamba manager with chunk ranges"
+
+    first, second = create_requests(
+        num_requests=2, num_tokens=32, same_prompt=True, block_size=block_size
+    )
+    scheduler.add_request(first)
+    for _ in range(3):
+        scheduler.schedule()
+        # Nothing may be published while the batch is mid-traversal, even though
+        # the mamba chunk range is already recorded.
+        _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(second)
+        assert cached_tokens == 0
+        assert first.request_id in chunk_ranges[0]._req_chunk_ranges
+
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[first.request_id],
+            sampled_token_ids=[[123]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    # Published at the frontier, and the range was consumed (the base scheduler's
+    # second cache_blocks call at a lower frontier is a no-op).
+    _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(second)
+    assert cached_tokens > 0
+    assert first.request_id not in chunk_ranges[0]._req_chunk_ranges
+
+
 def test_layered_prefill_pause_preserves_local_group():
     scheduler = create_layered_scheduler(
         model="Qwen/Qwen3-0.6B", pipeline_parallel_size=2, num_layer_groups=2
