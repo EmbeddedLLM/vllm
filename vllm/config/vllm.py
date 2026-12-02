@@ -1624,11 +1624,6 @@ class VllmConfig:
         parallel = self.parallel_config
         if scheduler.scheduler_cls is not None:
             raise ValueError("Layered prefill requires the built-in scheduler.")
-        # Async scheduling is accepted but has no effect here: layered keeps one
-        # engine step in flight (see max_concurrent_batches), and the engine
-        # waits for each step's output before scheduling the next. Accepting the
-        # flag keeps layered usable with the default scheduler config instead of
-        # refusing to start.
         if envs.VLLM_PP_TRANSPORT == "copy_engine":
             # create_pp_transport would silently fall back to NCCL; an explicit
             # opt-in to copy engines is a configuration error, not a surprise.
@@ -1873,6 +1868,7 @@ class VllmConfig:
         ):
             raise ValueError("Layered prefill requires the mp or uni executor.")
         executor_supports_async_sched = executor_class.supports_async_scheduling()
+        layered_prefill = self.scheduler_config.num_layer_groups > 1
         uses_rocm_deepep_ht_dbo = (
             current_platform.is_rocm()
             and self.parallel_config.enable_dbo
@@ -1891,6 +1887,12 @@ class VllmConfig:
                 raise ValueError(
                     f"`{executor_backend}` does not support async scheduling yet."
                 )
+            if layered_prefill:
+                logger.warning_once(
+                    "Async scheduling has no effect with layered prefill "
+                    "(one engine step is kept in flight); disabling it."
+                )
+                self.scheduler_config.async_scheduling = False
         elif self.scheduler_config.async_scheduling is None:
             # Enable async scheduling unless there is an incompatible option.
             if (
@@ -1915,6 +1917,15 @@ class VllmConfig:
                     "Async scheduling is disabled for ROCm DeepEP "
                     "high-throughput DBO because that combination can corrupt "
                     "DP+EP generation accuracy."
+                )
+                self.scheduler_config.async_scheduling = False
+            elif layered_prefill:
+                # Layered keeps one engine step in flight, so there is no host
+                # work to overlap with the GPU. Resolve the flag off instead of
+                # accepting one the engine loop ignores: draft token handoff in
+                # EngineCore.post_step and the output-placeholder paths read it.
+                logger.info_once(
+                    "Disabling asynchronous scheduling for layered prefill."
                 )
                 self.scheduler_config.async_scheduling = False
             else:

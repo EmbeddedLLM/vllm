@@ -92,7 +92,7 @@ DEVICE_TYPE = current_platform.device_type
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @pytest.mark.parametrize("gpt_oss", [False, True])
-def test_layered_prefill_keeps_async_scheduling_with_one_batch(
+def test_layered_prefill_disables_async_scheduling_with_one_batch(
     monkeypatch, enforce_eager, gpt_oss, tmp_path
 ):
     from transformers import GptOssConfig, LlamaConfig
@@ -122,7 +122,10 @@ def test_layered_prefill_keeps_async_scheduling_with_one_batch(
         # advances, so a pipelined batch queue has nothing to consume. Async
         # scheduling itself is left alone (the scheduler default keeps it on).
         assert config.max_concurrent_batches == 1
-        assert config.scheduler_config.async_scheduling
+        # Async scheduling is inert here and silently disables spec-decode draft
+        # handoff (EngineCore.post_step requires it to be off), so it is forced
+        # off rather than left at its default.
+        assert not config.scheduler_config.async_scheduling
         assert model.enforce_eager == enforce_eager
         assert config.compilation_config.mode == CompilationMode.NONE
         if enforce_eager:
