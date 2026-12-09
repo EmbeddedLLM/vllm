@@ -45,18 +45,22 @@ Set these options in `kv_connector_extra_config`:
 ## Standalone mode
 
 In standalone mode, a node-local `umbp_standalone_server` owns one DRAM pool.
-Engines and workers on the host attach to it, so cached prefixes can be shared
-across engines and survive engine restarts. Workers register GPU allocations
-through HIP IPC; transfers run in the server, and no KV bytes cross the socket.
+Engines and workers on the host attach to it. Compatible engines in the same
+tenant can reuse cached prefixes, even after an engine restarts. Workers register
+GPU allocations through HIP IPC. Transfers run in the server, and no KV bytes
+cross the socket.
 
 ### Start the server
 
 Launch the server from your MORI installation before the engines and keep it
-running independently. Its environment controls the DRAM pool size:
+running independently. Set `UMBP_STANDALONE_TENANT_DRAM_BUDGETS` to a map of
+tenant IDs to fixed DRAM quotas in bytes. This example gives `blue` 256 GiB
+and `green` 128 GiB in a 512 GiB pool. Omit the budget export for an unscoped pool.
 
 ```bash
 export UMBP_STANDALONE_ADDRESS=unix:///run/umbp/node.grpc.sock
 export UMBP_DRAM_CAPACITY=$((512 * 1024**3))
+export UMBP_STANDALONE_TENANT_DRAM_BUDGETS='{"blue":"274877906944","green":"137438953472"}'
 umbp_standalone_server
 ```
 
@@ -72,6 +76,10 @@ watermarks; see the MORI UMBP documentation. Set `UMBP_DRAM_HIGH_WM=0.99` and
 `UMBP_DRAM_LOW_WM=0.97` to match the embedded pool's defaults.
 
 ### Configure the connector
+
+For a server with tenant budgets, set `tenant_id` as shown in the
+[two-deployment example](#two-vllm-servers-using-one-standalone-umbp-server).
+For an unscoped server, use the following configuration.
 
 ```bash
 vllm serve <model> \
@@ -90,6 +98,7 @@ vllm serve <model> \
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `endpoint` | required | Server socket path, or `unix://` address. TCP is rejected. |
+| `tenant_id` | unset | Deployment ID configured on a standalone server with tenant DRAM budgets. Set the same ID for every worker and scheduler in the deployment. |
 | `startup_timeout_ms` | `30000` | How long a client waits for the server at startup. |
 | `lookup_timeout_ms` | `1000` | Deadline for each lookup, enforced by vLLM. A lookup past it is a cache miss, and later lookups miss at once until the server answers it. Also passed to MORI bindings that expose this option. |
 | `dedup_tp_replicated_kv` | `true` | Store KV that is identical on every TP rank once, written by TP rank 0 and loaded by every rank. It applies to cache groups whose layers all set `max_tp_shards=1`, such as MLA latents, when TP > 1 without context parallelism. |
@@ -97,6 +106,57 @@ vllm serve <model> \
 The connector never launches the server. Since the server owns the pool, the
 connector rejects `capacity_bytes`, `total_capacity_bytes`, and `dram_*`
 options. Use the [shared options](#shared-options) for transfer settings.
+
+### Two vLLM servers using one standalone UMBP server
+
+Start one tenant-capable MORI server with the `blue` and `green` budgets
+from [Start the server](#start-the-server). On the same host, launch each
+vLLM deployment in its own terminal. Its scheduler and workers use the
+operator-configured tenant ID for every request. MORI trusts workers that can
+connect to its Unix socket. Restrict socket access to the intended workers and
+route inference clients to the deployment they are authorized to use.
+
+#### Blue deployment on port 8001
+
+```bash
+vllm serve <model-a> \
+  --host 127.0.0.1 --port 8001 \
+  --enable-prefix-caching \
+  --kv-transfer-config '{
+    "kv_connector": "UMBPStoreConnector",
+    "kv_role": "kv_both",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "mode": "standalone",
+      "endpoint": "/run/umbp/node.grpc.sock",
+      "tenant_id": "blue"
+    }
+  }'
+```
+
+#### Green deployment on port 8002
+
+```bash
+vllm serve <model-b> \
+  --host 127.0.0.1 --port 8002 \
+  --enable-prefix-caching \
+  --kv-transfer-config '{
+    "kv_connector": "UMBPStoreConnector",
+    "kv_role": "kv_both",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "mode": "standalone",
+      "endpoint": "/run/umbp/node.grpc.sock",
+      "tenant_id": "green"
+    }
+  }'
+```
+
+For the same-model case, substitute the same checkpoint for `<model-a>` and
+`<model-b>`. For the different-model case, substitute a different checkpoint
+for each. Give each deployment a GPU, or set `--gpu-memory-utilization` on
+both so they fit on a shared GPU. Both deployments use the same UMBP socket.
+Each tenant has its own cache entries and fixed DRAM budget.
 
 ### Sharing and failure behavior
 
@@ -108,9 +168,11 @@ keys, so that KV never reaches UMBP-only engines. In standalone mode, KV that is
 identical on every TP rank is keyed without the TP rank, so the pool holds one
 copy (see `dedup_tp_replicated_kv`). The data-parallel rank is
 excluded, so DP ranks and engines serving the same model with the same layout
-share objects. Different layouts use different keys. Use `key_namespace` to
-separate weight versions that share a model path. There is no per-engine quota; engines can evict each
-other's objects.
+can share objects within a tenant. Different tenant IDs isolate both the entries
+and the DRAM charges, even for identical models and prompts. A write that would
+exceed the tenant's budget is skipped and generation continues. Different layouts
+use different keys. Use `key_namespace` to separate weight versions that share
+a model path. Without tenant budgets, engines share the server's capacity.
 
 | Event | Behavior |
 | --- | --- |
@@ -119,7 +181,7 @@ other's objects.
 | Server stalls while engines run | Lookups past `lookup_timeout_ms` report misses. A load or store that outlives `timeout_ms` stays pending, with its blocks held, until the server answers; new loads and stores fail immediately meanwhile. A synchronous wait on a stalled transfer raises. Shutdown does not wait on a stalled server. |
 | Server restarted at the same address | Engines attached before the restart lose their GPU registrations; restart them to resume offloading. |
 | Engine restarts | Objects remain in the server and are restored by the new engine. |
-| `POST /reset_prefix_cache?reset_external=true` | Clears the whole server pool, for every attached engine. |
+| `POST /reset_prefix_cache?reset_external=true` | Clears the configured tenant's entries. On an unscoped server, clears the whole pool. |
 
 ## Shared options
 

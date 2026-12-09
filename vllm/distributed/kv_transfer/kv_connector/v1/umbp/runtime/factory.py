@@ -31,6 +31,15 @@ class UMBPRuntimeConfig:
         mode = options.get("mode", "embedded")
         if mode not in {"embedded", "standalone"}:
             raise ValueError(f"unknown UMBP mode: {mode!r}")
+        if "tenant_dram_budgets" in options:
+            raise ValueError(
+                "Configure tenant_dram_budgets on the standalone UMBP server"
+            )
+        if "tenant_id" in options:
+            if mode != "standalone":
+                raise ValueError("tenant_id requires standalone UMBP")
+            if not isinstance(options["tenant_id"], str) or not options["tenant_id"]:
+                raise ValueError("tenant_id must be a non-empty string")
         namespace = options.get("key_namespace", "auto")
         if namespace != "auto" and (not isinstance(namespace, str) or not namespace):
             raise ValueError("key_namespace must be a non-empty string or 'auto'")

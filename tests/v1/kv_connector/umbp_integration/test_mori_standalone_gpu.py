@@ -177,44 +177,87 @@ def _close_while_server_stopped(address: str, server_pid: int, scenario: str):
     worker.close()
 
 
-def test_engine_restores_after_writer_exits(server, vllm_runner, monkeypatch):
-    """A fresh engine restores the writer's KV and reproduces its outputs."""
+@pytest.fixture
+def standalone_llm(vllm_runner, monkeypatch):
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    runner_kwargs = dict(
-        model_name=QWEN_MODEL,
-        revision=_REVISIONS[QWEN_MODEL],
-        enforce_eager=True,
-        block_size=BLOCK_SIZE,
-        enable_prefix_caching=True,
-        disable_log_stats=False,
-        gpu_memory_utilization=0.1,
-        max_num_seqs=8,
-        max_num_batched_tokens=2048,
-        kv_transfer_config={
-            "kv_connector": "UMBPStoreConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {
-                "mode": "standalone",
-                "endpoint": server.address,
-                "key_namespace": "engine-restart",
-                "startup_timeout_ms": 20000,
+
+    def launch(server, **options):
+        return vllm_runner(
+            model_name=QWEN_MODEL,
+            revision=_REVISIONS[QWEN_MODEL],
+            enforce_eager=True,
+            block_size=BLOCK_SIZE,
+            enable_prefix_caching=True,
+            disable_log_stats=False,
+            gpu_memory_utilization=0.1,
+            max_num_seqs=8,
+            max_num_batched_tokens=2048,
+            kv_transfer_config={
+                "kv_connector": "UMBPStoreConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "mode": "standalone",
+                    "endpoint": server.address,
+                    "key_namespace": "engine-restart",
+                    "startup_timeout_ms": 20000,
+                    **options,
+                },
             },
-        },
-    )
+        )
+
+    return launch
+
+
+def test_engine_restores_after_writer_exits(server, standalone_llm):
+    """A fresh engine restores the writer's KV and reproduces its outputs."""
     prompts = [
         _prompt(seed, 4 * BLOCK_SIZE + tail)
         for seed, tail in enumerate((1, 7, BLOCK_SIZE - 1))
     ]
-    with vllm_runner(**runner_kwargs) as writer:
+    with standalone_llm(server) as writer:
         computed = writer.llm.generate(prompts, PARAMS, use_tqdm=False)
         assert _external_tokens(writer.llm) == 0
         _reset_gpu_prefix_cache(writer.llm)
 
-    with vllm_runner(**runner_kwargs) as reader:
+    with standalone_llm(server) as reader:
         restored = reader.llm.generate(prompts, PARAMS, use_tqdm=False)
         assert _external_tokens(reader.llm) == 3 * 4 * BLOCK_SIZE
         _assert_same_outputs(computed, restored)
+
+
+def test_tenant_budget_and_clear_across_engines(
+    standalone_llm, tmp_path, socket_dir, monkeypatch
+):
+    """Identical model keys in two deployments have independent budgets and clears."""
+    # One 16-token Qwen3 block fits on one 2 MiB DRAM page.
+    monkeypatch.setenv("UMBP_DISTRIBUTED_DRAM_PAGE_SIZE", str(2 << 20))
+    monkeypatch.setenv(
+        "UMBP_STANDALONE_TENANT_DRAM_BUDGETS", '{"a":"8388608","b":"2097152"}'
+    )
+    first, second = (_prompt(seed, BLOCK_SIZE + 1) for seed in (0, 1))
+
+    def external_hits(llm, prompt):
+        before = _external_tokens(llm)
+        llm.generate(prompt, PARAMS, use_tqdm=False)
+        _reset_gpu_prefix_cache(llm)
+        return _external_tokens(llm) - before
+
+    with standalone_server(tmp_path, socket_dir, 16 << 20) as store:
+        with standalone_llm(store, tenant_id="a") as a:
+            computed = a.llm.generate(first, PARAMS, use_tqdm=False)
+            _reset_gpu_prefix_cache(a.llm)
+        with standalone_llm(store, tenant_id="b") as b:
+            assert external_hits(b.llm, first) == 0
+            assert external_hits(b.llm, first) == BLOCK_SIZE
+            assert external_hits(b.llm, second) == 0
+            assert external_hits(b.llm, second) == 0  # b's only page is occupied
+            assert b.llm.reset_prefix_cache(reset_connector=True)
+            assert external_hits(b.llm, first) == 0
+        with standalone_llm(store, tenant_id="a") as a:
+            restored = a.llm.generate(first, PARAMS, use_tqdm=False)
+            assert _external_tokens(a.llm) == BLOCK_SIZE
+            _assert_same_outputs(computed, restored)
 
 
 @pytest.mark.skipif(current_platform.device_count() < 2, reason="needs 2 GPUs")

@@ -735,6 +735,9 @@ def _build(vllm_config):
         ({"capacity_bytes": 1024}, "owns its DRAM pool"),
         ({"total_capacity_bytes": 1024}, "owns its DRAM pool"),
         ({"dram_prefault": False}, "owns its DRAM pool"),
+        ({"tenant_dram_budgets": {"a": 4096}}, "server"),
+        ({"tenant_id": ""}, "tenant_id"),
+        ({"tenant_id": 7}, "tenant_id"),
         ({"auto_start": True}, "owns its DRAM pool"),
         ({"startup_timeout_ms": 0}, "startup_timeout_ms"),
         ({"lookup_timeout_ms": 0}, "lookup_timeout_ms"),
@@ -749,6 +752,12 @@ def _build(vllm_config):
 def test_config_rejects_invalid_standalone_options(options, match):
     with pytest.raises(ValueError, match=match):
         _build(_standalone_config(**options))
+
+
+def test_tenant_requires_mori_with_tenant_support(server):
+    # The fake MORI binding models a release without the tenant_id property.
+    with pytest.raises(RuntimeError, match="MORI.*tenant_id"):
+        _runtime(tenant_id="blue").create_scheduler_handle("ns", RankTopology(), None)
 
 
 @pytest.mark.parametrize("lookup_timeout_ms", [None, 1])

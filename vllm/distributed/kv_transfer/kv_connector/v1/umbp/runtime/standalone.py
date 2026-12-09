@@ -3,8 +3,8 @@
 """Standalone UMBP runtime backed by a node-local `umbp_standalone_server`.
 
 The server owns one DRAM pool per host. Every engine, data-parallel rank, and
-worker on that host attaches to it over a Unix-domain socket, so KV stored by
-one engine is reusable by the others and survives engine restarts. Workers
+worker on that host attaches to it over a Unix-domain socket. KV survives
+engine restarts and can be reused by engines in the same tenant. Workers
 register their GPU KV allocations with the server through HIP IPC; the server
 then copies between those allocations and its pool directly.
 
@@ -189,6 +189,10 @@ def _build_client(options: dict[str, Any]) -> Any:
     standalone = UMBPStandaloneProcessConfig()
     standalone.address = address
     standalone.auto_start = False
+    if "tenant_id" in options:
+        if not hasattr(standalone, "tenant_id"):
+            raise RuntimeError("Installed MORI bindings do not support tenant_id")
+        standalone.tenant_id = options["tenant_id"]
     standalone.startup_timeout_ms = int(options.get("startup_timeout_ms", 30000))
     if hasattr(standalone, "lookup_timeout_ms"):
         standalone.lookup_timeout_ms = int(options.get("lookup_timeout_ms", 1000))
@@ -198,8 +202,7 @@ def _build_client(options: dict[str, Any]) -> Any:
         client = UMBPClient(client_config)
     except RuntimeError as exc:
         raise RuntimeError(
-            f"cannot attach to the UMBP standalone server at {address}; start "
-            "umbp_standalone_server on this host first"
+            f"cannot attach to the UMBP standalone server at {address}: {exc}"
         ) from exc
     mode = client.get_deployment_mode()
     if mode != UMBPDeploymentMode.StandaloneProcess:
@@ -276,9 +279,7 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return False
         if cleared:
             logger.warning(
-                "Cleared the UMBP standalone pool at %s; this removes KV for "
-                "every engine attached to it",
-                self._address,
+                "Cleared UMBP entries visible to this client at %s", self._address
             )
         else:
             logger.warning("UMBP standalone clear at %s failed", self._address)
