@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
@@ -173,11 +174,102 @@ def test_make_dummy_padding_controls_moe_routing(monkeypatch, is_padding: bool):
     hidden_states = torch.randn(num_tokens, 4, device=DEVICE)
     router_logits = torch.randn(num_tokens, 8, device=DEVICE)
 
-    with set_forward_context(None, VllmConfig(), is_padding=batch.is_padding):
+    with set_forward_context(
+        None,
+        VllmConfig(),
+        is_padding=batch.is_padding,
+        num_valid_rows=buffers.num_valid_rows,
+    ):
         _, topk_ids, _ = fused_topk(hidden_states, router_logits, 2, False)
 
     assert bool((topk_ids == -1).all()) is is_padding
     assert bool((topk_ids >= 0).all()) is not is_padding
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA/ROCm top-k."
+)
+def test_make_dummy_partial_padding_controls_moe_routing(monkeypatch):
+    """A padded decode bucket routes only its real rows to experts."""
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    num_tokens, valid_rows = 8, 5
+    buffers = InputBuffers(
+        max_num_reqs=4, max_num_tokens=num_tokens, device=torch.device(DEVICE)
+    )
+    batch = InputBatch.make_dummy(4, num_tokens, buffers, is_padding=False)
+    batch.is_padding[:valid_rows].fill_(False)
+    batch.is_padding[valid_rows:].fill_(True)
+    if buffers.num_valid_rows is not None:
+        buffers.num_valid_rows.fill_(valid_rows)
+    hidden_states = torch.randn(num_tokens, 4, device=DEVICE)
+    router_logits = torch.randn(num_tokens, 8, device=DEVICE)
+
+    with set_forward_context(
+        None,
+        VllmConfig(),
+        is_padding=batch.is_padding,
+        num_valid_rows=buffers.num_valid_rows,
+    ):
+        topk_weights, topk_ids, _ = fused_topk(hidden_states, router_logits, 2, False)
+
+    assert (topk_ids[:valid_rows] >= 0).all()
+    assert (topk_ids[valid_rows:] == -1).all()
+    assert (topk_weights[:valid_rows] > 0).all()
+
+
+def test_prepare_padding_updates_valid_rows():
+    """InputBuffers updates both the mask and the optional device count."""
+    device = torch.device(DEVICE)
+    buffers = InputBuffers(max_num_reqs=4, max_num_tokens=8, device=device)
+    is_padding = buffers.prepare_padding(5, 8)
+    assert is_padding.tolist() == [False] * 5 + [True] * 3
+    if current_platform.is_rocm():
+        assert buffers.num_valid_rows is not None
+        assert buffers.num_valid_rows.item() == 5
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm AITER.")
+def test_prepare_padding_graph_replay(monkeypatch):
+    """Replayed AITER top-k follows InputBuffers.prepare_padding updates."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    try:
+        assert rocm_aiter_ops.is_fused_moe_enabled()
+        device = torch.device(DEVICE)
+        buffers = InputBuffers(max_num_reqs=4, max_num_tokens=8, device=device)
+        is_padding = buffers.prepare_padding(5, 8)
+        hidden = torch.randn(8, 4, device=device)
+        logits = torch.randn(8, 8, device=device)
+        with set_forward_context(
+            None,
+            create_test_vllm_config(),
+            is_padding=is_padding,
+            num_valid_rows=buffers.num_valid_rows,
+        ):
+            fused_topk(hidden, logits, 2, False)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                fused_topk(hidden, logits, 2, False)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                _, out_ids, _ = fused_topk(hidden, logits, 2, False)
+
+            for valid_rows in (3, 8, 0):
+                buffers.prepare_padding(valid_rows, 8)
+                graph.replay()
+                torch.accelerator.synchronize()
+                assert (out_ids[valid_rows:] == -1).all()
+                if valid_rows:
+                    assert (out_ids[:valid_rows] >= 0).all()
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
 
 
 def test_prepare_dcp_local_seq_lens_uses_shared_buffer(monkeypatch):

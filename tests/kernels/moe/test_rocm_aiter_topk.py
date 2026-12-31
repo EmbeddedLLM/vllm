@@ -22,10 +22,21 @@ if not current_platform.is_rocm():
 
 # this import statement is needed to ensure the ops are registered
 import vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe  # noqa: F401
+from tests.config_utils import create_test_vllm_config
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_router import (  # noqa: E501
     AiterSharedRoutedFusedMoERouter,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    FusedTopKBiasRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+    FusedTopKRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+    GroupedTopKRouter,
 )
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
@@ -369,11 +380,22 @@ def aiter_shared_expert_fusion(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv(name, "1")
     rocm_aiter_ops.refresh_env_variables()
     monkeypatch.setattr(rocm_aiter_moe, "aiter_topK_meta_data", None)
+    monkeypatch.setattr(rocm_aiter_moe, "aiter_topK_ep_shared_cols", 0)
     rocm_aiter_moe.init_aiter_topK_meta_data.cache_clear()
     yield
     monkeypatch.undo()
     rocm_aiter_ops.refresh_env_variables()
     rocm_aiter_moe.init_aiter_topK_meta_data.cache_clear()
+
+
+@pytest.fixture
+def aiter_topk_enabled(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    yield
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
 
 
 @pytest.mark.parametrize(
@@ -755,3 +777,296 @@ def test_fused_shared_expert_rows_owned_once_after_ep_dispatch(
 
     assert not owners(localize=False).eq(1).all()
     assert owners(localize=True).eq(1).all()
+
+
+def _call_aiter_topk_with_count(
+    op: str,
+    gating: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    count: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> None:
+    if op == "topk_softmax":
+        rocm_aiter_ops.topk_softmax(
+            weights,
+            ids,
+            token_expert_indices,
+            gating,
+            True,
+            num_valid_rows=count,
+        )
+    elif op == "topk_gating":
+        rocm_aiter_ops.topk_gating(
+            weights,
+            ids,
+            token_expert_indices,
+            gating,
+            True,
+            score_func="softmax",
+            num_valid_rows=count,
+        )
+    elif op == "biased_grouped_topk":
+        assert bias is not None
+        rocm_aiter_ops.biased_grouped_topk(
+            gating,
+            bias,
+            weights,
+            ids,
+            1,
+            1,
+            True,
+            num_valid_rows=count,
+        )
+    elif op == "grouped_topk":
+        rocm_aiter_ops.grouped_topk(
+            gating,
+            weights,
+            ids,
+            1,
+            1,
+            True,
+            "softmax",
+            1.0,
+            num_valid_rows=count,
+        )
+    else:
+        raise ValueError(op)
+
+
+@pytest.mark.parametrize(
+    "op", ["topk_softmax", "topk_gating", "biased_grouped_topk", "grouped_topk"]
+)
+def test_aiter_topk_num_valid_rows_masks_padding(op):
+    set_random_seed(0)
+    num_tokens, num_experts, topk, valid_rows = 8, 64, 4, 5
+    gating = torch.randn((num_tokens, num_experts), dtype=torch.bfloat16, device="cuda")
+    weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+    token_expert_indices = torch.empty(
+        (num_tokens, topk), dtype=torch.int32, device="cuda"
+    )
+    count = torch.tensor([valid_rows], dtype=torch.int32, device="cuda")
+    bias = torch.randn(num_experts, dtype=gating.dtype, device="cuda")
+    _call_aiter_topk_with_count(
+        op, gating, weights, ids, token_expert_indices, count, bias
+    )
+    torch.accelerator.synchronize()
+
+    assert ((ids[:valid_rows] >= 0) & (ids[:valid_rows] < num_experts)).all()
+    sorted_ids = ids[:valid_rows].sort(dim=-1).values
+    assert (sorted_ids[:, 1:] != sorted_ids[:, :-1]).all()
+    assert (weights[:valid_rows] > 0).all()
+    assert (ids[valid_rows:] == -1).all()
+    assert (weights[valid_rows:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "op", ["topk_softmax", "topk_gating", "biased_grouped_topk", "grouped_topk"]
+)
+def test_aiter_topk_num_valid_rows_graph_replay(op):
+    """The count is read on device, so a replayed graph follows each step."""
+    set_random_seed(1)
+    num_tokens, num_experts, topk = 8, 64, 4
+    gating = torch.randn((num_tokens, num_experts), dtype=torch.bfloat16, device="cuda")
+    weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+    token_expert_indices = torch.empty(
+        (num_tokens, topk), dtype=torch.int32, device="cuda"
+    )
+    count = torch.tensor([num_tokens], dtype=torch.int32, device="cuda")
+    bias = torch.randn(num_experts, dtype=gating.dtype, device="cuda")
+
+    def route() -> None:
+        _call_aiter_topk_with_count(
+            op, gating, weights, ids, token_expert_indices, count, bias
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        route()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        route()
+
+    for valid_rows in (0, 3, num_tokens, 5):
+        count.fill_(valid_rows)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert ((ids[:valid_rows] >= 0) & (ids[:valid_rows] < num_experts)).all()
+        assert (ids[valid_rows:] == -1).all()
+        assert (weights[valid_rows:] == 0).all()
+
+
+def test_flat_topk_num_valid_rows_masks_padding():
+    gating, bias, weights, ids = _routing_inputs(1, 64, 4, torch.float32, torch.float32)
+    count = torch.tensor([0], dtype=torch.int32, device="cuda")
+    sigmoid_bias_flat_topk(gating, bias, weights, ids, True, 1.0, num_valid_rows=count)
+    torch.accelerator.synchronize()
+    assert (ids == -1).all()
+    assert (weights == 0).all()
+
+    count.fill_(1)
+    sigmoid_bias_flat_topk(gating, bias, weights, ids, True, 1.0, num_valid_rows=count)
+    torch.accelerator.synchronize()
+    assert ((ids >= 0) & (ids < 64)).all()
+    assert (weights > 0).all()
+
+
+def _make_aiter_router(router_kind: str):
+    if router_kind == "fused_topk":
+        return FusedTopKRouter(top_k=8, global_num_experts=64)
+    if router_kind == "fused_topk_bias":
+        return FusedTopKBiasRouter(
+            top_k=8,
+            global_num_experts=64,
+            e_score_correction_bias=torch.randn(
+                64, dtype=torch.bfloat16, device="cuda"
+            ),
+            scoring_func="sigmoid",
+        )
+    if router_kind == "grouped_topk":
+        return GroupedTopKRouter(
+            top_k=8,
+            global_num_experts=64,
+            num_expert_group=8,
+            topk_group=4,
+            scoring_func="softmax",
+        )
+    raise ValueError(router_kind)
+
+
+@pytest.fixture(params=["fused_topk", "fused_topk_bias", "grouped_topk"])
+def aiter_router_inputs(request, aiter_topk_enabled):
+    assert rocm_aiter_ops.is_fused_moe_enabled()
+    set_random_seed(0)
+    hidden = torch.empty((8, 16), dtype=torch.bfloat16, device="cuda")
+    logits = torch.randn((8, 64), dtype=torch.bfloat16, device="cuda")
+    return _make_aiter_router(request.param), hidden, logits
+
+
+def test_aiter_router_num_valid_rows_masks_padded_rows(
+    monkeypatch, aiter_router_inputs
+):
+    """Real AITER routers mask padded rows and preserve valid-row routing."""
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    num_tokens, valid_rows = 8, 5
+    router, hidden, logits = aiter_router_inputs
+
+    baseline_weights, baseline_ids = router.select_experts(hidden, logits, torch.int32)
+    is_padding = torch.zeros(num_tokens, dtype=torch.bool, device="cuda")
+    is_padding[valid_rows:] = True
+    count = torch.tensor([valid_rows], dtype=torch.int32, device="cuda")
+
+    with set_forward_context(
+        None, create_test_vllm_config(), is_padding=is_padding, num_valid_rows=count
+    ):
+        weights, ids = router.select_experts(hidden, logits, torch.int32)
+    assert torch.equal(ids[:valid_rows], baseline_ids[:valid_rows])
+    torch.testing.assert_close(weights[:valid_rows], baseline_weights[:valid_rows])
+    assert (ids[valid_rows:] == -1).all()
+    assert (weights[valid_rows:] == 0).all()
+
+    # Without a wired count, the boolean mask still drops padding rows.
+    with set_forward_context(None, create_test_vllm_config(), is_padding=is_padding):
+        no_count_weights, no_count_ids = router.select_experts(
+            hidden, logits, torch.int32
+        )
+    assert torch.equal(no_count_ids[:valid_rows], baseline_ids[:valid_rows])
+    torch.testing.assert_close(
+        no_count_weights[:valid_rows], baseline_weights[:valid_rows]
+    )
+    assert (no_count_ids[valid_rows:] == -1).all()
+    assert (no_count_weights[valid_rows:] == 0).all()
+
+
+def test_aiter_router_non_prefix_padding_fallback(monkeypatch, aiter_router_inputs):
+    """The boolean fallback masks the exact non-prefix padding rows."""
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    router, hidden, logits = aiter_router_inputs
+    baseline_weights, baseline_ids = router.select_experts(hidden, logits, torch.int32)
+    padding = torch.tensor(
+        [False, True, False, False, True, False, False, False], device="cuda"
+    )
+    with set_forward_context(None, create_test_vllm_config(), is_padding=padding):
+        weights, ids = router.select_experts(hidden, logits, torch.int32)
+    valid = ~padding
+    assert torch.equal(ids[valid], baseline_ids[valid])
+    torch.testing.assert_close(weights[valid], baseline_weights[valid])
+    assert (ids[padding] == -1).all()
+    assert (weights[padding] == 0).all()
+
+
+def test_aiter_router_skip_padding_disabled_preserves_routing(
+    monkeypatch, aiter_router_inputs
+):
+    """VLLM_MOE_SKIP_PADDING=0 leaves routing unmasked."""
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    router, hidden, logits = aiter_router_inputs
+    baseline_weights, baseline_ids = router.select_experts(hidden, logits, torch.int32)
+    is_padding = torch.zeros(8, dtype=torch.bool, device="cuda")
+    is_padding[5:] = True
+    count = torch.tensor([5], dtype=torch.int32, device="cuda")
+    with set_forward_context(
+        None, create_test_vllm_config(), is_padding=is_padding, num_valid_rows=count
+    ):
+        weights, ids = router.select_experts(hidden, logits, torch.int32)
+    assert torch.equal(ids, baseline_ids)
+    torch.testing.assert_close(weights, baseline_weights)
+
+
+@pytest.mark.parametrize("is_ep", [False, True], ids=["no_ep", "ep_sentinel"])
+def test_aiter_shared_routed_router_padding_preserves_shared_meta(
+    monkeypatch, aiter_shared_expert_fusion, is_ep
+):
+    """Padded routed prefix must not clear reusable shared/sentinel columns."""
+    assert rocm_aiter_ops.is_fused_moe_enabled()
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    rocm_aiter_moe.init_aiter_topK_meta_data(
+        n_routed_experts=64,
+        n_shared_experts=1,
+        top_k=4,
+        tp_rank=0,
+        tp_size=2 if is_ep else 1,
+        max_num_tokens=16,
+        is_EP=is_ep,
+    )
+    meta = rocm_aiter_moe.aiter_topK_meta_data
+    assert meta is not None
+    initial_ids = meta[1][:8].clone()
+    if is_ep:
+        # Rank 0 owns even rows; odd rows carry the fake-expert sentinel.
+        assert initial_ids[0, 4] == 64
+        assert initial_ids[1, 4] == 65
+        assert initial_ids[0, 5] == 65
+    router = create_fused_moe_router(
+        top_k=4,
+        global_num_experts=64,
+        renormalize=True,
+        num_fused_shared_experts=1,
+        has_shared_expert_gate=False,
+    )
+    assert isinstance(router, AiterSharedRoutedFusedMoERouter)
+    set_random_seed(0)
+    hidden = torch.empty((8, 16), dtype=torch.bfloat16, device="cuda")
+    logits = torch.randn((8, 64), dtype=torch.bfloat16, device="cuda")
+    padding = torch.tensor(
+        [False, True, False, False, True, False, False, False], device="cuda"
+    )
+    with set_forward_context(None, create_test_vllm_config(), is_padding=padding):
+        weights, ids = router.select_experts(hidden, logits, torch.int32)
+    assert (ids[padding, :4] == -1).all()
+    assert (weights[padding, :4] == 0).all()
+    assert torch.equal(ids[:, 4:], initial_ids[:, 4:])
+    assert torch.equal(weights[:, 4:], torch.ones_like(weights[:, 4:]))
+
+    # A following full batch must still see intact shared/sentinel columns.
+    full_padding = torch.zeros(8, dtype=torch.bool, device="cuda")
+    with set_forward_context(None, create_test_vllm_config(), is_padding=full_padding):
+        full_weights, full_ids = router.select_experts(hidden, logits, torch.int32)
+    assert (full_ids[:, :4] >= 0).all()
+    assert torch.equal(full_ids[:, 4:], initial_ids[:, 4:])
+    assert torch.equal(full_weights[:, 4:], torch.ones_like(full_weights[:, 4:]))

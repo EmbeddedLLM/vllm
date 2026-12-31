@@ -1603,9 +1603,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
-        is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        is_padding[:num_tokens].fill_(False)
-        is_padding[num_tokens:].fill_(True)
+        is_padding = self.input_buffers.prepare_padding(
+            num_tokens, num_tokens_after_padding
+        )
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -2354,6 +2354,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
                 query_start_loc_cpu=torch.from_numpy(
                     input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+                ),
+                num_valid_rows=(
+                    self.input_buffers.num_valid_rows
+                    if self.pcp_manager is None
+                    else None
                 ),
             ):
                 self.kv_connector.pre_forward(

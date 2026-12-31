@@ -238,21 +238,36 @@ def test_multiple_expert_groups_use_grouped_topk() -> None:
     )
 
     assert isinstance(router, GroupedTopKRouter)
-    assert not router.skip_padding
+    assert router.masks_padding
 
 
-def test_grouped_topk_padding_skip_must_be_enabled() -> None:
+@pytest.mark.parametrize("router_kind", ["grouped", "fused_topk_bias"])
+@pytest.mark.parametrize("num_fused_shared_experts", [0, 1])
+def test_masks_padding_reflects_fused_shared_experts(
+    router_kind: str, num_fused_shared_experts: int
+) -> None:
+    kwargs: dict = {}
+    if router_kind == "grouped":
+        kwargs = {
+            "use_grouped_topk": True,
+            "num_expert_group": 8,
+            "topk_group": 4,
+        }
+        expected_cls = GroupedTopKRouter
+    else:
+        kwargs = {"e_score_correction_bias": torch.zeros(128)}
+        expected_cls = FusedTopKBiasRouter
+
     router = create_fused_moe_router(
         top_k=4,
         global_num_experts=128,
-        use_grouped_topk=True,
-        num_expert_group=8,
-        topk_group=4,
-        skip_padding=True,
+        renormalize=True,
+        num_fused_shared_experts=num_fused_shared_experts,
+        **kwargs,
     )
 
-    assert isinstance(router, GroupedTopKRouter)
-    assert router.skip_padding
+    assert type(router) is expected_cls
+    assert router.masks_padding is (num_fused_shared_experts == 0)
 
 
 def test_degenerate_grouped_config_with_bias_uses_topk_bias() -> None:

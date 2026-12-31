@@ -565,6 +565,7 @@ def _rocm_aiter_topk_softmax_impl(
     renormalize: bool,
     num_shared_experts: int = 0,
     shared_expert_scoring_func: str = "",
+    num_valid_rows: torch.Tensor | None = None,
 ) -> None:
     from aiter import topk_softmax
 
@@ -576,6 +577,7 @@ def _rocm_aiter_topk_softmax_impl(
         renormalize,
         num_shared_experts,
         shared_expert_scoring_func,
+        num_valid_rows=num_valid_rows,
     )
 
 
@@ -590,6 +592,7 @@ def _rocm_aiter_topk_gating_impl(
     score_func: str = "softmax",
     correction_bias: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    num_valid_rows: torch.Tensor | None = None,
 ) -> None:
     # Callers pick this op only for launches AITER's topk_gating supports (see
     # dispatch_topk_softmax_func/dispatch_topk_sigmoid_func and fused_topk_bias);
@@ -609,6 +612,7 @@ def _rocm_aiter_topk_gating_impl(
         routed_scaling_factor=routed_scaling_factor,
         score_func=score_func,
         num_shared_experts=num_shared_experts,
+        num_valid_rows=num_valid_rows,
     )
 
 
@@ -623,6 +627,7 @@ def _rocm_aiter_topk_gating_fake(
     score_func: str = "softmax",
     correction_bias: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    num_valid_rows: torch.Tensor | None = None,
 ) -> None:
     pass
 
@@ -636,6 +641,7 @@ def _rocm_aiter_biased_grouped_topk_impl(
     topk_group: int,
     need_renorm: bool,
     routed_scaling_factor: float = 1.0,  # mul to topk_weights
+    num_valid_rows: torch.Tensor | None = None,
 ) -> None:
     from aiter import biased_grouped_topk
 
@@ -648,6 +654,7 @@ def _rocm_aiter_biased_grouped_topk_impl(
         topk_group,
         need_renorm,
         routed_scaling_factor,
+        num_valid_rows=num_valid_rows,
     )
 
 
@@ -660,6 +667,7 @@ def _rocm_aiter_grouped_topk_impl(
     need_renorm: bool,
     scoring_func: str = "softmax",
     routed_scaling_factor: float = 1.0,  # mul to topk_weights
+    num_valid_rows: torch.Tensor | None = None,
 ) -> None:
     is_softmax = scoring_func == "softmax"
     from aiter import grouped_topk
@@ -673,6 +681,7 @@ def _rocm_aiter_grouped_topk_impl(
         need_renorm,
         is_softmax,
         routed_scaling_factor,
+        num_valid_rows=num_valid_rows,
     )
 
 
@@ -4396,6 +4405,8 @@ class rocm_aiter_ops:
         renormalize: bool,
         num_shared_experts: int = 0,
         shared_expert_scoring_func: str = "",
+        *,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         torch.ops.vllm.rocm_aiter_topk_softmax(
             topk_weights,
@@ -4405,6 +4416,7 @@ class rocm_aiter_ops:
             renormalize,
             num_shared_experts,
             shared_expert_scoring_func,
+            num_valid_rows,
         )
         return topk_weights, topk_indices
 
@@ -4420,6 +4432,8 @@ class rocm_aiter_ops:
         score_func: str = "softmax",
         correction_bias: torch.Tensor | None = None,
         routed_scaling_factor: float = 1.0,
+        *,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         torch.ops.vllm.rocm_aiter_topk_gating(
             topk_weights,
@@ -4432,6 +4446,7 @@ class rocm_aiter_ops:
             score_func,
             correction_bias,
             routed_scaling_factor,
+            num_valid_rows,
         )
         return topk_weights, topk_indices
 
@@ -4442,6 +4457,8 @@ class rocm_aiter_ops:
         token_expert_indices: torch.Tensor,
         gating_output: torch.Tensor,
         renormalize: bool,
+        *,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         return rocm_aiter_ops.topk_gating(
             topk_weights,
@@ -4450,6 +4467,7 @@ class rocm_aiter_ops:
             gating_output,
             renormalize,
             score_func="sigmoid",
+            num_valid_rows=num_valid_rows,
         )
 
     @staticmethod
@@ -4462,6 +4480,8 @@ class rocm_aiter_ops:
         topk_group: int,
         need_renorm: bool,
         routed_scaling_factor: float = 1.0,
+        *,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> None:
         if correction_bias.dtype != gating_output.dtype:
             correction_bias = correction_bias.to(gating_output.dtype)
@@ -4484,6 +4504,7 @@ class rocm_aiter_ops:
                 topk_ids,
                 need_renorm,
                 routed_scaling_factor,
+                num_valid_rows=num_valid_rows,
             )
             return
         torch.ops.vllm.rocm_aiter_biased_grouped_topk(
@@ -4495,6 +4516,7 @@ class rocm_aiter_ops:
             topk_group,
             need_renorm,
             routed_scaling_factor,
+            num_valid_rows,
         )
 
     @staticmethod
@@ -4507,6 +4529,8 @@ class rocm_aiter_ops:
         need_renorm: bool,
         scoring_func: str = "softmax",
         routed_scaling_factor: float = 1.0,
+        *,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> None:
         torch.ops.vllm.rocm_aiter_grouped_topk(
             gating_output,
@@ -4517,6 +4541,7 @@ class rocm_aiter_ops:
             need_renorm,
             scoring_func,
             routed_scaling_factor,
+            num_valid_rows,
         )
 
     @staticmethod

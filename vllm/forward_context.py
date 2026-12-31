@@ -133,6 +133,14 @@ class DPMetadata:
         return torch.cumsum(num_tokens_across_sp_cpu, dim=0)
 
 
+@dataclass(frozen=True, slots=True)
+class MoePaddingState:
+    """Device row count paired with the `is_padding` mask it was derived from."""
+
+    num_valid_rows: torch.Tensor
+    padding_mask: torch.Tensor
+
+
 @dataclass
 class ForwardContext:
     # copy from vllm_config.compilation_config.static_forward_context
@@ -159,6 +167,10 @@ class ForwardContext:
     # tokens. Consumers can use it to skip work for padded tokens. None when
     # the producer does not set it.
     is_padding: torch.Tensor | None = None
+
+    # Device int32 count of real rows paired with the `is_padding` mask it
+    # was derived from; a model that replaces `is_padding` invalidates it.
+    moe_padding: MoePaddingState | None = None
 
     # CPU tensor `[num_reqs + 1]` with the offset of each request in the token
     # axis. None when the producer does not set it.
@@ -239,6 +251,7 @@ def create_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     query_start_loc_cpu: torch.Tensor | None = None,
+    num_valid_rows: torch.Tensor | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -258,6 +271,11 @@ def create_forward_context(
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
         query_start_loc_cpu=query_start_loc_cpu,
+        moe_padding=(
+            MoePaddingState(num_valid_rows, is_padding)
+            if num_valid_rows is not None and is_padding is not None
+            else None
+        ),
     )
 
 
@@ -289,6 +307,7 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     query_start_loc_cpu: torch.Tensor | None = None,
+    num_valid_rows: torch.Tensor | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -357,6 +376,7 @@ def set_forward_context(
         skip_compiled,
         is_padding=is_padding,
         query_start_loc_cpu=query_start_loc_cpu,
+        num_valid_rows=num_valid_rows,
     )
 
     try:

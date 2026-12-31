@@ -9,9 +9,14 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     get_routing_method_type,
 )
-from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    BaseRouter,
+    mask_moe_padding,
+    resolve_moe_padding,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     dispatch_topk_softmax_func,
+    fused_topk,
 )
 
 
@@ -32,6 +37,14 @@ class AiterSharedRoutedFusedMoERouter(BaseRouter):
 
     Only instantiated when rocm_aiter fused-MoE is active and
     num_fused_shared_experts > 0.
+
+    masks_padding stays False: AITER writes shared/sentinel columns for every
+    row, so a device row count masks only the routed prefix. Without a device
+    count, the boolean fallback also masks only the routed prefix; shared and
+    sentinel columns are never cleared because they are pre-filled once in
+    `init_aiter_topK_meta_data` and reused across layers and steps. Padded rows
+    therefore still dispatch shared-expert work; a known limitation until AITER
+    masks shared-expert columns for padded rows.
     """
 
     def __init__(
@@ -84,10 +97,6 @@ class AiterSharedRoutedFusedMoERouter(BaseRouter):
         topk = self.top_k
         num_fse = self.num_fused_shared_experts
 
-        token_expert_indices = torch.empty(
-            M, topk, dtype=torch.int32, device=hidden_states.device
-        )
-
         if not self.has_shared_expert_gate or rocm_aiter_ops.fuse_sigmoid_in_kernel(
             aiter_topK_meta_data
         ):
@@ -121,6 +130,10 @@ class AiterSharedRoutedFusedMoERouter(BaseRouter):
                 num_shared_experts=shared_args[0],
                 shared_expert_scoring_func=shared_args[1],
             )
+            token_expert_indices = torch.empty(
+                M, topk, dtype=torch.int32, device=hidden_states.device
+            )
+            num_valid_rows, fallback_padding = resolve_moe_padding(M)
             topk_func(
                 topk_weights,
                 topk_ids,
@@ -128,34 +141,27 @@ class AiterSharedRoutedFusedMoERouter(BaseRouter):
                 router_logits,
                 self.renormalize,
                 *shared_args,
+                num_valid_rows=num_valid_rows,
             )
+            if fallback_padding is not None:
+                total_topk_weights, total_topk_ids = mask_moe_padding(
+                    total_topk_weights,
+                    total_topk_ids,
+                    fallback_padding,
+                    num_routed=topk,
+                )
             return total_topk_weights, total_topk_ids
 
         routing_logits = router_logits[:, :-num_fse]
         shared_logits = router_logits[:, -num_fse:]
 
-        topk_weights = torch.empty(
-            M, topk, dtype=torch.float32, device=hidden_states.device
-        )
-        topk_ids = torch.empty(
-            M,
-            topk,
-            dtype=torch.int32 if indices_type is None else indices_type,
-            device=hidden_states.device,
-        )
-
-        topk_func = dispatch_topk_softmax_func(
-            use_rocm_aiter=rocm_aiter_ops.is_fused_moe_enabled(),
-            topk_weights=topk_weights,
-            topk_indices=topk_ids,
+        topk_weights, topk_ids, _ = fused_topk(
+            hidden_states=hidden_states,
             gating_output=routing_logits,
-        )
-        topk_weights, topk_ids = topk_func(
-            topk_weights,
-            topk_ids,
-            token_expert_indices,
-            routing_logits,
-            self.renormalize,
+            topk=topk,
+            renormalize=self.renormalize,
+            indices_type=indices_type,
+            scoring_func="softmax",
         )
 
         if aiter_topK_meta_data is not None:

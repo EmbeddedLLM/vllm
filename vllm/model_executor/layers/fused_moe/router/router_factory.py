@@ -66,7 +66,6 @@ def create_fused_moe_router(
     # Deepseek V4 vision routing bias parameters
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
-    skip_padding: bool = False,
 ) -> FusedMoERouter:
     """Factory function to create the appropriate FusedMoERouter subclass based on
     the provided parameters.
@@ -103,8 +102,6 @@ def create_fused_moe_router(
             experts (must be 1.0 for the AITER shared-expert router)
         has_shared_expert_gate: Whether the last num_fused_shared_experts
             columns of router_logits are shared-expert gate logits
-        skip_padding: With ROCm AITER fused MoE, let grouped routing mask
-            padding rows; otherwise it follows VLLM_MOE_SKIP_PADDING
 
     Grouped topk and fused topk bias arguments:
         routed_scaling_factor: Scaling factor for routed weights
@@ -215,7 +212,6 @@ def create_fused_moe_router(
                 routed_scaling_factor=routed_scaling_factor,
                 e_score_correction_bias=e_score_correction_bias,
                 num_fused_shared_experts=num_fused_shared_experts,
-                skip_padding=skip_padding,
             )
         # Otherwise fall through to the non-grouped chain below.
 

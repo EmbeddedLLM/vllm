@@ -335,6 +335,125 @@ def test_runner_prepares_monolithic_logits(monkeypatch, device, dp_size):
     assert torch.all(logits == 7)
 
 
+def test_resolve_moe_padding_rejects_replaced_padding_mask(monkeypatch):
+    """The count is only trusted for the exact padding mask it was built from."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        resolve_moe_padding,
+    )
+
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    mask = torch.zeros(4, dtype=torch.bool)
+    count = torch.tensor([3], dtype=torch.int32)
+    with set_forward_context(
+        None, create_test_vllm_config(), is_padding=mask, num_valid_rows=count
+    ):
+        num_valid_rows, fallback_padding = resolve_moe_padding(4)
+        assert num_valid_rows is count
+        assert fallback_padding is None
+        replacement = torch.zeros_like(mask)
+        get_forward_context().is_padding = replacement
+        num_valid_rows, fallback_padding = resolve_moe_padding(4)
+        assert num_valid_rows is None
+        assert fallback_padding is not None
+        assert torch.equal(fallback_padding, replacement)
+
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    with set_forward_context(
+        None, create_test_vllm_config(), is_padding=mask, num_valid_rows=count
+    ):
+        assert resolve_moe_padding(4) == (None, None)
+
+
+def test_fused_topk_native_fallback_skips_post_mask(monkeypatch):
+    """AITER enabled does not imply the selected sigmoid top-k is AITER.
+
+    Non-contiguous gating falls back to the native wrapper, which masks padded
+    IDs itself and preserves native weight semantics; do not post-mask again.
+    """
+    from tests.config_utils import create_test_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.router import fused_topk_router
+
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    monkeypatch.setattr(
+        fused_topk_router,
+        "rocm_aiter_ops",
+        SimpleNamespace(
+            is_fused_moe_enabled=lambda: True,
+            is_topk_gating_enabled=lambda: True,
+        ),
+    )
+    seen = {}
+
+    def fake_native_topk_sigmoid(
+        topk_weights,
+        topk_indices,
+        token_expert_indices,
+        gating_output,
+        renormalize=False,
+        *,
+        is_padding=None,
+    ):
+        seen["is_padding"] = is_padding
+        assert is_padding is not None
+        topk_weights.fill_(1.0)
+        topk_indices.copy_(torch.where(is_padding[:, None], -1, 0))
+        return topk_weights, topk_indices
+
+    monkeypatch.setattr(fused_topk_router.ops, "topk_sigmoid", fake_native_topk_sigmoid)
+
+    def unexpected_post_mask(*args, **kwargs):
+        pytest.fail("native fallback must not be post-masked")
+
+    monkeypatch.setattr(fused_topk_router, "mask_moe_padding", unexpected_post_mask)
+    padding = torch.tensor([False] * 5 + [True] * 3)
+    # Non-contiguous gating forces dispatch_topk_sigmoid_func to native.
+    logits = torch.randn(8, 8).t()
+    with set_forward_context(None, create_test_vllm_config(), is_padding=padding):
+        weights, ids, _ = fused_topk_router.fused_topk(
+            hidden_states=torch.empty(8, 4),
+            gating_output=logits,
+            topk=2,
+            renormalize=True,
+            scoring_func="sigmoid",
+        )
+    assert seen["is_padding"] is not None
+    assert torch.equal(seen["is_padding"], padding)
+    assert (ids[padding] == -1).all()
+    assert (ids[~padding] >= 0).all()
+    assert (weights[padding] > 0).all()
+
+
+def test_mask_moe_padding_preserves_shared_and_input_columns():
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        mask_moe_padding,
+    )
+
+    weights = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    ids = torch.tensor([[10, 11, 100, 101], [12, 13, 102, 103]], dtype=torch.int32)
+    padding = torch.tensor([False, True])
+    orig_weights = weights.clone()
+    orig_ids = ids.clone()
+
+    masked_weights, masked_ids = mask_moe_padding(weights, ids, padding, num_routed=2)
+    assert torch.equal(weights, orig_weights)
+    assert torch.equal(ids, orig_ids)
+    assert torch.equal(masked_weights[0], orig_weights[0])
+    assert torch.equal(masked_ids[0], orig_ids[0])
+    assert (masked_weights[1, :2] == 0).all()
+    assert (masked_ids[1, :2] == -1).all()
+    assert torch.equal(masked_weights[1, 2:], orig_weights[1, 2:])
+    assert torch.equal(masked_ids[1, 2:], orig_ids[1, 2:])
+
+    full_weights, full_ids = mask_moe_padding(weights, ids, padding)
+    assert (full_weights[1] == 0).all()
+    assert (full_ids[1] == -1).all()
+    assert torch.equal(weights, orig_weights)
+    assert torch.equal(ids, orig_ids)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused top-k needs CUDA")
 @pytest.mark.parametrize("router_masks", [True, False])
 def test_runner_routes_dp_padding_rows_to_no_expert(monkeypatch, router_masks):

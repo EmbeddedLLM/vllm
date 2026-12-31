@@ -15,6 +15,8 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     BaseRouter,
     get_moe_padding_mask,
+    mask_moe_padding,
+    resolve_moe_padding,
 )
 from vllm.model_executor.layers.fused_moe.router.dsv4_topk import (
     can_use_dsv4_topk,
@@ -276,6 +278,7 @@ def fused_topk_bias(
         num_experts = gating_output.shape[-1]
         num_expert_group = _aiter_get_num_expert_group(num_experts)
         if _aiter_can_use_biased_grouped_topk(num_experts, topk):
+            num_valid_rows, fallback_padding = resolve_moe_padding(M)
             topk_weights = torch.empty(
                 M, topk, dtype=torch.float32, device=hidden_states.device
             )
@@ -293,9 +296,14 @@ def fused_topk_bias(
                 num_expert_group=num_expert_group,
                 topk_group=num_expert_group,
                 need_renorm=renormalize,
+                num_valid_rows=num_valid_rows,
             )
             if routed_scaling_factor != 1.0:
                 topk_weights *= routed_scaling_factor
+            if fallback_padding is not None:
+                topk_weights, topk_ids = mask_moe_padding(
+                    topk_weights, topk_ids, fallback_padding
+                )
             return topk_weights, topk_ids
 
     if (
@@ -324,6 +332,7 @@ def fused_topk_bias(
             num_shared_experts=0,
             shared_expert_scoring_func="",
         ):
+            num_valid_rows, fallback_padding = resolve_moe_padding(M)
             rocm_aiter_ops.topk_gating(
                 topk_weights,
                 topk_ids,
@@ -333,7 +342,12 @@ def fused_topk_bias(
                 score_func=scoring_func,
                 correction_bias=e_score_correction_bias,
                 routed_scaling_factor=routed_scaling_factor,
+                num_valid_rows=num_valid_rows,
             )
+            if fallback_padding is not None:
+                topk_weights, topk_ids = mask_moe_padding(
+                    topk_weights, topk_ids, fallback_padding
+                )
             return topk_weights, topk_ids
 
     if scoring_func == "sqrtsoftplus":
@@ -421,6 +435,11 @@ def fused_topk_bias(
     topk_weights = topk_weights.to(torch.float32)
     if routed_scaling_factor != 1.0:
         topk_weights *= routed_scaling_factor
+    if rocm_aiter_ops.is_fused_moe_enabled():
+        # Torch fallback has no in-kernel row count, so mask here.
+        topk_weights, topk_indices = mask_moe_padding(
+            topk_weights, topk_indices, get_moe_padding_mask(topk_indices.shape[0])
+        )
     return topk_weights, topk_indices.to(
         torch.int32 if indices_type is None else indices_type
     )
@@ -469,7 +488,7 @@ class FusedTopKBiasRouter(BaseRouter):
 
     @property
     def masks_padding(self) -> bool:
-        return not rocm_aiter_ops.is_fused_moe_enabled()
+        return self.num_fused_shared_experts == 0
 
     @property
     def routing_method_type(self) -> RoutingMethodType:

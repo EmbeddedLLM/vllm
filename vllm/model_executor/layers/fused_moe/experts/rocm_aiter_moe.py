@@ -202,6 +202,7 @@ def rocm_aiter_grouped_topk(
     routed_scaling_factor: float = 1.0,
     e_score_correction_bias: torch.Tensor | None = None,
     num_fused_shared_experts: int = 0,
+    num_valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     token = hidden_states.shape[0]
     device = hidden_states.device
@@ -242,6 +243,7 @@ def rocm_aiter_grouped_topk(
             topk_group,
             renormalize,
             routed_scaling_factor=routed_scaling_factor,
+            num_valid_rows=num_valid_rows,
         )
     else:
         assert scoring_func == "softmax" or scoring_func == "sigmoid"
@@ -254,6 +256,7 @@ def rocm_aiter_grouped_topk(
             renormalize,
             scoring_func,
             routed_scaling_factor=routed_scaling_factor,
+            num_valid_rows=num_valid_rows,
         )
 
     if (

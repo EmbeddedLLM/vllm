@@ -232,9 +232,8 @@ def FusedMoEFactory(
         routed_experts_cls: Custom RoutedExperts class (None = use default)
         moe_config_cls: Custom FusedMoEConfig class (None = use default)
         routed_experts_args: Additional arguments for routed_experts constructor
-        skip_padding: With ROCm AITER fused MoE, let grouped routing mask
-            padding rows under DeepEP v2; otherwise it follows
-            VLLM_MOE_SKIP_PADDING.
+        skip_padding: Retained for compatibility; ignored. Padding rows are
+            masked through the router's shared padding path.
         intermediate_size_unpadded: Global intermediate size the checkpoint
             holds, when `intermediate_size` is padded (None = not padded)
 
@@ -343,7 +342,6 @@ def FusedMoEFactory(
             else 1.0,
             e_score_correction_bias=e_score_correction_bias,
             num_fused_shared_experts=num_fused_shared_experts,
-            skip_padding=(skip_padding and moe_parallel_config.use_deepep_v2_kernels),
             # Fused shared-expert slot weight. When the runner scales the output,
             # the runner scales the combined output by routed_scaling_factor, so
             # the shared slot weight must be 1/routed_scaling_factor for its net

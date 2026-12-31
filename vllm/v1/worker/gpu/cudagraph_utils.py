@@ -874,6 +874,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 )
                 # Capture with dummy rows marked as padding.
                 input_buffers.is_padding.fill_(True)
+                # DBO forward contexts do not pass num_valid_rows; routers
+                # fall back to the boolean padding mask.
                 finish = self.ubatch_runner.begin_capturable_run(
                     model, model_inputs, ubatch_state, for_capture=True
                 )
@@ -904,6 +906,10 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             # Capture with dummy rows marked as padding.
             input_buffers.is_padding.fill_(True)
+            # Mark all capture rows valid so expert kernels are traced; a
+            # replayed graph reads the live count from this buffer.
+            if input_buffers.num_valid_rows is not None:
+                input_buffers.num_valid_rows.fill_(num_tokens)
             is_padding = input_buffers.is_padding[:num_tokens]
             if pcp_manager is not None:
                 is_padding = pcp_manager.moe_is_padding(is_padding)
@@ -924,6 +930,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
+                    num_valid_rows=(
+                        input_buffers.num_valid_rows if pcp_manager is None else None
+                    ),
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside
