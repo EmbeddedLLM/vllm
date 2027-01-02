@@ -14,9 +14,12 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     BaseRouter,
     get_moe_padding_mask,
+    mask_moe_padding,
+    resolve_moe_padding,
 )
 
 
+# Native top-k wrappers mask with `is_padding` directly.
 def vllm_topk_softmax(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -182,16 +185,17 @@ def fused_topk(
         M, topk, dtype=torch.int32, device=hidden_states.device
     )
 
+    use_aiter = rocm_aiter_ops.is_fused_moe_enabled()
     if scoring_func == "softmax":
         topk_func = dispatch_topk_softmax_func(
-            use_rocm_aiter=rocm_aiter_ops.is_fused_moe_enabled(),
+            use_rocm_aiter=use_aiter,
             topk_weights=topk_weights,
             topk_indices=topk_ids,
             gating_output=gating_output,
         )
     elif scoring_func == "sigmoid":
         topk_func = dispatch_topk_sigmoid_func(
-            use_rocm_aiter=rocm_aiter_ops.is_fused_moe_enabled(),
+            use_rocm_aiter=use_aiter,
             topk_weights=topk_weights,
             topk_indices=topk_ids,
             gating_output=gating_output,
@@ -199,10 +203,28 @@ def fused_topk(
     else:
         raise ValueError(f"Unsupported scoring function: {scoring_func}")
 
+    uses_aiter_topk = (
+        topk_func is not vllm_topk_softmax and topk_func is not vllm_topk_sigmoid
+    )
+    if uses_aiter_topk:
+        num_valid_rows, fallback_padding = resolve_moe_padding(M)
+    else:
+        num_valid_rows, fallback_padding = None, None
+
     # Idle ranks still participate in dispatch, but have no local routing work.
     if M > 0:
+        topk_kwargs = {"num_valid_rows": num_valid_rows} if uses_aiter_topk else {}
         topk_weights, topk_ids = topk_func(
-            topk_weights, topk_ids, token_expert_indices, gating_output, renormalize
+            topk_weights,
+            topk_ids,
+            token_expert_indices,
+            gating_output,
+            renormalize,
+            **topk_kwargs,
+        )
+    if M > 0 and fallback_padding is not None:
+        topk_weights, topk_ids = mask_moe_padding(
+            topk_weights, topk_ids, fallback_padding
         )
     return topk_weights, topk_ids, token_expert_indices
 
@@ -228,7 +250,7 @@ class FusedTopKRouter(BaseRouter):
 
     @property
     def masks_padding(self) -> bool:
-        return not rocm_aiter_ops.is_fused_moe_enabled()
+        return True
 
     @property
     def routing_method_type(self) -> RoutingMethodType:

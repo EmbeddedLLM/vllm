@@ -144,6 +144,56 @@ def get_moe_padding_mask(num_tokens: int) -> torch.Tensor | None:
     return None
 
 
+def resolve_moe_padding(
+    num_tokens: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return `(num_valid_rows, fallback_padding_mask)` for a MoE top-k launch.
+
+    Uses the runner's device row count when it belongs to the current
+    `is_padding` mask; otherwise returns the boolean mask to apply as fallback
+    (for example after sequence/PCP parallel routing replaces `is_padding`).
+    Both are None when VLLM_MOE_SKIP_PADDING is off or padding metadata is
+    absent or does not cover these rows (naive DP all-gather).
+    """
+    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
+        return None, None
+
+    context = get_forward_context()
+    mask = context.is_padding
+    if mask is None or mask.shape[0] < num_tokens:
+        return None, None
+
+    state = context.moe_padding
+    if state is not None and state.padding_mask is mask:
+        return state.num_valid_rows, None
+
+    return None, mask[:num_tokens]
+
+
+def mask_moe_padding(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    is_padding: torch.Tensor | None,
+    *,
+    num_routed: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the boolean padding mask when a router cannot mask in-kernel.
+
+    Pass `num_routed` when trailing shared/sentinel columns must stay populated:
+    only the leading routed columns are masked.
+    """
+    if is_padding is None:
+        return topk_weights, topk_ids
+    mask = is_padding.unsqueeze(1)
+    if num_routed is None or topk_ids.shape[1] <= num_routed:
+        return topk_weights.masked_fill(mask, 0), topk_ids.masked_fill(mask, -1)
+    weights = topk_weights.clone()
+    ids = topk_ids.clone()
+    weights[:, :num_routed].masked_fill_(mask, 0)
+    ids[:, :num_routed].masked_fill_(mask, -1)
+    return weights, ids
+
+
 class BaseRouter(FusedMoERouter):
     """Base class providing common functionality for all router implementations.
 

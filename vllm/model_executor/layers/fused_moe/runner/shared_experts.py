@@ -11,10 +11,8 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
-from vllm.utils.torch_utils import (
-    aux_stream,
-    current_stream,
-)
+from vllm.utils.multi_stream_utils import run_on_aux_stream
+from vllm.utils.torch_utils import aux_stream
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
 )
@@ -151,17 +149,18 @@ class SharedExperts(torch.nn.Module):
         assert self._stream is not None
         idx = self._output_idx
         assert self._output[idx] is None
-        self._input_ready_event[idx].record(current_stream())
-        with self._stream:
-            self._input_ready_event[idx].wait(self._stream)
-            self._output[idx] = self._layer(shared_experts_input)
-            self._output_ready_event[idx].record(self._stream)
+        self._output[idx] = run_on_aux_stream(
+            lambda: self._layer(shared_experts_input),
+            self._input_ready_event[idx],
+            self._output_ready_event[idx],
+            self._stream,
+        )
         return True
 
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
         assert self._stream is not None
-        self._output_ready_event[self._output_idx].wait(current_stream())
+        self._output_ready_event[self._output_idx].wait()
 
     @property
     def _output_idx(self) -> int:

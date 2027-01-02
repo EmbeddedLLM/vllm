@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
@@ -29,6 +30,13 @@ class InputBuffers:
         self.input_ids = torch.zeros(max_num_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
         self.is_padding = torch.zeros(max_num_tokens, dtype=torch.bool, device=device)
+        # First element: number of real rows in `is_padding` for the step.
+        # Only ROCm AITER top-k consumes this device count.
+        self.num_valid_rows = (
+            torch.full((1,), max_num_tokens, dtype=torch.int32, device=device)
+            if current_platform.is_rocm()
+            else None
+        )
         self.query_start_loc = torch.zeros(
             max_num_reqs + 1, dtype=torch.int32, device=device
         )
@@ -37,6 +45,16 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+
+    def prepare_padding(
+        self, num_tokens: int, num_tokens_after_padding: int
+    ) -> torch.Tensor:
+        is_padding = self.is_padding[:num_tokens_after_padding]
+        is_padding[:num_tokens].fill_(False)
+        is_padding[num_tokens:].fill_(True)
+        if self.num_valid_rows is not None:
+            self.num_valid_rows.fill_(num_tokens)
+        return is_padding
 
 
 @dataclass(slots=True)
@@ -136,6 +154,15 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # [num_reqs_padded, num_speculative_tokens + 1] parent of each verify row
+    # within its request (-1 for the root, chains for requests without drafts).
+    # Set only when the speculator drafts trees; see `SpecTreeInputs`.
+    spec_tree_parents: torch.Tensor | None = None
+    # Set by the tree rejection sampler: `[num_reqs, num_speculative_tokens + 1]`
+    # verify row at each depth of the accepted path, whose length is the
+    # request's `num_sampled` (0 within a prefill).
+    spec_tree_path: torch.Tensor | None = None
+
     @classmethod
     def make_dummy(
         cls,
@@ -200,8 +227,10 @@ class InputBatch:
         input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 
-        input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
-        is_padding = input_buffers.is_padding[:num_tokens_after_padding]
+        num_valid_rows = 0 if is_padding else num_tokens_after_padding
+        padding_mask = input_buffers.prepare_padding(
+            num_valid_rows, num_tokens_after_padding
+        )
 
         logits_indices = query_start_loc[1 : num_reqs + 1] - 1
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
@@ -255,7 +284,7 @@ class InputBatch:
             decode_graph_eligible=decode_graph_eligible,
             input_ids=input_ids,
             positions=positions,
-            is_padding=is_padding,
+            is_padding=padding_mask,
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,

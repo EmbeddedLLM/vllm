@@ -9,7 +9,6 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     CompilationConfig,
     VllmConfig,
@@ -78,14 +77,10 @@ def _single_group_reference(
     reason="This test is skipped on non-CUDA/ROCm platform.",
 )
 @pytest.mark.parametrize("skip_env", ["0", "1"])
-@pytest.mark.parametrize("skip_padding", [False, True])
 @pytest.mark.parametrize("use_fused", [False, True])
-def test_grouped_topk_masks_padding(
-    skip_env: str, skip_padding: bool, use_fused: bool, monkeypatch
-):
+def test_grouped_topk_masks_padding(skip_env: str, use_fused: bool, monkeypatch):
     """Grouped top-k gives padding rows expert id -1 whenever
-    VLLM_MOE_SKIP_PADDING is on, like fused top-k; on ROCm AITER only when the
-    model opts in."""
+    VLLM_MOE_SKIP_PADDING is on, like fused top-k."""
     set_random_seed(0)
     monkeypatch.setenv("VLLM_USE_FUSED_MOE_GROUPED_TOPK", str(int(use_fused)))
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", skip_env)
@@ -97,7 +92,6 @@ def test_grouped_topk_masks_padding(
         global_num_experts=896,
         num_expert_group=1,
         topk_group=1,
-        skip_padding=skip_padding,
         e_score_correction_bias=torch.randn((896,), device="cuda"),
     )
 
@@ -115,9 +109,8 @@ def test_grouped_topk_masks_padding(
     torch.testing.assert_close(
         topk_weights[0][order], baseline_weights[0][baseline_order]
     )
-    masks = skip_padding or not rocm_aiter_ops.is_fused_moe_enabled()
-    assert router.masks_padding is masks
-    if masks and skip_env == "1":
+    assert router.masks_padding
+    if skip_env == "1":
         assert torch.all(topk_ids[1] == -1)
         assert torch.all(topk_weights[1] == 0)
     else:
@@ -143,7 +136,6 @@ def test_grouped_topk_skips_mask_for_rows_gathered_before_routing(
         global_num_experts=896,
         num_expert_group=1,
         topk_group=1,
-        skip_padding=True,
         e_score_correction_bias=torch.randn((896,), device="cuda"),
     )
     is_padding = torch.tensor([False, True], device="cuda")

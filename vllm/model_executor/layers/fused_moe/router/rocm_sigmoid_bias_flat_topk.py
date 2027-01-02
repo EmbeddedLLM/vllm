@@ -48,6 +48,7 @@ _NUM_WARPS = 1
 def _sigmoid_bias_flat_topk_kernel(
     logits_ptr,
     bias_ptr,
+    num_valid_rows_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
     stride_lm,
@@ -59,6 +60,7 @@ def _sigmoid_bias_flat_topk_kernel(
     TOPK: tl.constexpr,
     BLOCK_K: tl.constexpr,
     RENORM: tl.constexpr,
+    HAS_VALID_ROWS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = tl.arange(0, BLOCK_E)
@@ -76,6 +78,15 @@ def _sigmoid_bias_flat_topk_kernel(
 
     w_row = topk_weights_ptr + pid.to(tl.int64) * stride_wm
     i_row = topk_ids_ptr + pid.to(tl.int64) * stride_im
+    kk = tl.arange(0, BLOCK_K)
+    kmask = kk < TOPK
+    if HAS_VALID_ROWS:
+        valid = pid < tl.load(num_valid_rows_ptr)
+        # Padding rows: ids -1, weights 0. The valid path overwrites these.
+        tl.store(w_row + kk, 0.0, mask=kmask)
+        tl.store(i_row + kk, -1, mask=kmask)
+    else:
+        valid = pid >= 0
 
     # Fast path: TOPK rounds of fp32 max (DPP-fused v_max) that also record the
     # round in which each expert was taken. With no exact score ties exactly
@@ -97,8 +108,8 @@ def _sigmoid_bias_flat_topk_kernel(
             scale = routed_scaling_factor / tl.maximum(wsum, 1e-20)
         else:
             scale = routed_scaling_factor
-        tl.store(w_row + rnd, s * scale, mask=picked)
-        tl.store(i_row + rnd, offs, mask=picked)
+        tl.store(w_row + rnd, s * scale, mask=picked & valid)
+        tl.store(i_row + rnd, offs, mask=picked & valid)
     else:
         # Exact ties: pack (order-preserving score, E-1-idx) into a unique
         # int64 key so equal scores resolve to the lower expert id.
@@ -108,14 +119,12 @@ def _sigmoid_bias_flat_topk_kernel(
         sentinel = tl.full([BLOCK_E], -2147483648, tl.int32).to(tl.int64) << 32
         key = tl.where(emask, key, sentinel)
 
-        kk = tl.arange(0, BLOCK_K)
         sel = tl.zeros([BLOCK_K], dtype=tl.int64)
         for k in tl.static_range(TOPK):
             mk = tl.max(key, axis=0)
             sel = tl.where(kk == k, mk, sel)
             key = tl.where(key == mk, sentinel, key)
 
-        kmask = kk < TOPK
         ids = (BLOCK_E - 1) - (sel & (BLOCK_E - 1)).to(tl.int32)
         ids = tl.where(kmask, ids, 0)
         # Pre-bias sigmoid of the chosen experts, re-derived from the logits
@@ -127,8 +136,8 @@ def _sigmoid_bias_flat_topk_kernel(
             w = w * (routed_scaling_factor / tl.maximum(tl.sum(w, axis=0), 1e-20))
         else:
             w = w * routed_scaling_factor
-        tl.store(w_row + kk, w, mask=kmask)
-        tl.store(i_row + kk, ids, mask=kmask)
+        tl.store(w_row + kk, w, mask=kmask & valid)
+        tl.store(i_row + kk, ids, mask=kmask & valid)
 
 
 def can_use_sigmoid_bias_flat_topk(
@@ -173,6 +182,8 @@ def sigmoid_bias_flat_topk(
     topk_ids: torch.Tensor,
     need_renorm: bool,
     routed_scaling_factor: float = 1.0,
+    *,
+    num_valid_rows: torch.Tensor | None = None,
 ) -> None:
     """In-place equivalent of aiter.biased_grouped_topk when no group is
     eliminated, i.e. topk_group >= num_expert_group."""
@@ -191,6 +202,7 @@ def sigmoid_bias_flat_topk(
     _sigmoid_bias_flat_topk_kernel[(num_tokens,)](
         gating_output,
         correction_bias,
+        num_valid_rows if num_valid_rows is not None else topk_ids,
         topk_weights,
         topk_ids,
         gating_output.stride(0),
@@ -202,5 +214,6 @@ def sigmoid_bias_flat_topk(
         TOPK=topk,
         BLOCK_K=triton.next_power_of_2(topk),
         RENORM=bool(need_renorm),
+        HAS_VALID_ROWS=num_valid_rows is not None,
         num_warps=_NUM_WARPS,
     )

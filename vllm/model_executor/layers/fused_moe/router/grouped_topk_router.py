@@ -19,6 +19,8 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     BaseRouter,
     get_moe_padding_mask,
+    mask_moe_padding,
+    resolve_moe_padding,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
@@ -275,7 +277,6 @@ class GroupedTopKRouter(BaseRouter):
         e_score_correction_bias: torch.Tensor | None = None,
         num_fused_shared_experts: int = 0,
         eplb_state: EplbLayerState | None = None,
-        skip_padding: bool = False,
     ):
         super().__init__(
             top_k=top_k,
@@ -289,11 +290,10 @@ class GroupedTopKRouter(BaseRouter):
         self.routed_scaling_factor = routed_scaling_factor
         self.e_score_correction_bias = e_score_correction_bias
         self.num_fused_shared_experts = num_fused_shared_experts
-        self.skip_padding = skip_padding
 
     @property
     def masks_padding(self) -> bool:
-        return self.skip_padding or not rocm_aiter_ops.is_fused_moe_enabled()
+        return self.num_fused_shared_experts == 0
 
     @property
     def routing_method_type(self) -> RoutingMethodType:
@@ -345,20 +345,22 @@ class GroupedTopKRouter(BaseRouter):
                 )
             return topk_weights, topk_ids
 
-        is_padding = (
-            get_moe_padding_mask(router_logits.shape[0]) if self.masks_padding else None
-        )
-
         # Select grouped_topk implementation
         if rocm_aiter_ops.is_fused_moe_enabled():
             if not rocm_aiter_ops.is_fusion_moe_shared_experts_enabled():
                 assert self.num_fused_shared_experts == 0
+            num_valid_rows, fallback_padding = resolve_moe_padding(
+                router_logits.shape[0]
+            )
             grouped_topk_impl = partial(
                 rocm_aiter_grouped_topk,
                 num_fused_shared_experts=self.num_fused_shared_experts,
+                num_valid_rows=num_valid_rows,
             )
         else:
+            is_padding = get_moe_padding_mask(router_logits.shape[0])
             grouped_topk_impl = partial(grouped_topk, is_padding=is_padding)
+            fallback_padding = None
 
         topk_weights, topk_ids = grouped_topk_impl(
             hidden_states=hidden_states,
@@ -372,9 +374,9 @@ class GroupedTopKRouter(BaseRouter):
             e_score_correction_bias=self.e_score_correction_bias,
         )
 
-        # AITER retains its existing interface and masking behavior.
-        if rocm_aiter_ops.is_fused_moe_enabled() and is_padding is not None:
-            topk_weights = topk_weights.masked_fill(is_padding.unsqueeze(1), 0)
-            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        if fallback_padding is not None:
+            topk_weights, topk_ids = mask_moe_padding(
+                topk_weights, topk_ids, fallback_padding, num_routed=self.top_k
+            )
 
         return topk_weights, topk_ids
